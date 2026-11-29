@@ -41,6 +41,10 @@ use notify_rust::{Notification, NotificationResponse};
 
 const APP_NAME: &str = "Cosmic Mail";
 const DESKTOP_ENTRY: &str = "dev.pluscosmic.mail";
+/// XDG icon-theme name installed by the Linux package (`hicolor/*/apps/cosmic-mail.png`,
+/// matching `Icon=cosmic-mail` in `dev.pluscosmic.mail.desktop`). macOS and Windows ignore
+/// `.icon()` and take their icons from the app bundle and `IconUri` respectively.
+const ICON_NAME: &str = "cosmic-mail";
 const ACTION_DEFAULT: &str = "default";
 const ACTION_MARK_READ: &str = "mark-read";
 const ACTION_ARCHIVE: &str = "archive";
@@ -166,7 +170,7 @@ fn build_notification(toast: &Toast, sound: bool) -> Notification {
         .appname(APP_NAME)
         .summary(&toast.summary)
         .body(&toast.body)
-        .icon(DESKTOP_ENTRY);
+        .icon(ICON_NAME);
 
     #[cfg(target_os = "macos")]
     if sound {

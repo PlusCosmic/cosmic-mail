@@ -390,7 +390,9 @@ Global preferences (non-secret) live in `$XDG_CONFIG_HOME/cosmic-mail/settings.j
 - Linux: plain freedesktop D-Bus notifications, for any notification daemon:
   - `appname("Cosmic Mail")` — daemons that rule per app name (mako, dunst) can theme or
     script it.
-  - `.hint(Hint::DesktopEntry("dev.pluscosmic.mail".into()))` — icon + association.
+  - `.icon("cosmic-mail")` (the hicolor theme icon name installed by the Linux package, matching
+    `Icon=cosmic-mail` in `dev.pluscosmic.mail.desktop`) and
+    `.hint(Hint::DesktopEntry("dev.pluscosmic.mail".into()))` — icon + association.
   - a `default` action (body click) plus `mark-read` / `archive` actions on single-message
     toasts, waited on by a thread per notification (`wait_for_response`).
   - sound: the `message-new-email` sound-name hint when it sounds, else `suppress-sound`.
