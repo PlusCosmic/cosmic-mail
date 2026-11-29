@@ -486,6 +486,7 @@ impl Backend {
                         text: cached.text,
                         to_addrs: cached.to_addrs,
                         cc_addrs: cached.cc_addrs,
+                        reply_to_addrs: cached.reply_to_addrs,
                         attachments,
                     });
                 }
@@ -520,14 +521,19 @@ impl Backend {
                 .db
                 .lock()
                 .map_err(|_| AppError::msg("db lock poisoned"))?;
+            let snippet = sync_imap::snippet_for_body(body.text.as_deref(), body.html.as_deref());
             store::set_body(
                 &conn,
                 message_id,
-                body.text.as_deref(),
-                body.html.as_deref(),
-                &body.to_addrs,
-                &body.cc_addrs,
-                sync_imap::snippet_for_body(body.text.as_deref(), body.html.as_deref()).as_deref(),
+                &store::BodyUpdate {
+                    text: body.text.as_deref(),
+                    html: body.html.as_deref(),
+                    to_addrs: &body.to_addrs,
+                    cc_addrs: &body.cc_addrs,
+                    reply_to_addrs: &body.reply_to_addrs,
+                    references: &body.references,
+                    snippet: snippet.as_deref(),
+                },
             )
             .map_err(AppError::from)?;
             store::replace_attachments(&conn, message_id, &body.attachments)
@@ -551,6 +557,7 @@ impl Backend {
             text: body.text,
             to_addrs: body.to_addrs,
             cc_addrs: body.cc_addrs,
+            reply_to_addrs: body.reply_to_addrs,
             attachments,
         })
     }
@@ -787,9 +794,14 @@ impl Backend {
     }
 
     /// Submit a plain-text message through the selected account's SMTP server.
+    ///
+    /// For generic IMAP accounts, best-effort `APPEND`s the sent copy (with
+    /// `\Seen`, `Bcc` already stripped) to the account's `Sent` folder and
+    /// refreshes its tail. Gmail is skipped because its SMTP auto-saves to
+    /// `[Gmail]/Sent Mail`.
     pub async fn send_message(&self, input: SendMessageInput) -> AppResult<()> {
         let account = load_account(&input.account_id)?;
-        let reply_message_id = if let Some(local_message_id) = input.reply_to_message_id {
+        let reply_headers = if let Some(local_message_id) = input.reply_to_message_id {
             let metadata = {
                 let conn = self
                     .db
@@ -802,14 +814,116 @@ impl Backend {
             if metadata.account_id != account.id {
                 return Err(AppError::msg("reply message belongs to another account"));
             }
-            metadata.message_id
+            crate::send::ReplyHeaders {
+                in_reply_to: metadata.message_id,
+                references: metadata.references,
+            }
         } else {
-            None
+            crate::send::ReplyHeaders::default()
         };
 
-        crate::send::send(&account, &input, reply_message_id.as_deref())
+        let raw = crate::send::send(&account, &input, &reply_headers)
             .await
-            .map_err(AppError::from)
+            .map_err(AppError::from)?;
+
+        if account.kind != AccountKind::Gmail {
+            let sent_folder = {
+                let conn = self
+                    .db
+                    .lock()
+                    .map_err(|_| AppError::msg("db lock poisoned"))?;
+                store::find_folder_by_role(&conn, &account.id, store::FolderRole::Sent)
+                    .map_err(AppError::from)?
+            };
+            if let Some(folder) = sent_folder {
+                if let Err(err) = self
+                    .append_and_refresh_sent(&account, &folder.name, &raw)
+                    .await
+                {
+                    tracing::warn!(
+                        account_id = %account.id,
+                        folder = %folder.name,
+                        error = %err,
+                        "message sent via SMTP, but failed to append copy to Sent folder"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Best-effort IMAP `APPEND` of a sent message to `sent_folder_name` with
+    /// `\Seen`, followed by a lightweight tail refresh on the same session so
+    /// the real server-assigned UID appears in `Sent` immediately.
+    async fn append_and_refresh_sent(
+        &self,
+        account: &Account,
+        sent_folder_name: &str,
+        raw: &[u8],
+    ) -> anyhow::Result<()> {
+        let mut session = sync_imap::connect(account).await?;
+        sync_imap::append_message(&mut session, sent_folder_name, Some("(\\Seen)"), raw).await?;
+
+        // Best-effort refresh of newly appended envelope(s) on the same session.
+        let refresh: anyhow::Result<Option<i64>> = async {
+            let status = sync_imap::status(&mut session, sent_folder_name).await?;
+            let (folder_id, last_uid) = {
+                let conn = self
+                    .db
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+                let (folder_id, _) = store::upsert_folder(
+                    &conn,
+                    &account.id,
+                    sent_folder_name,
+                    store::FolderRole::Sent,
+                    status.uidvalidity,
+                )?;
+                store::set_folder_counts(&conn, folder_id, status.exists, status.unseen)?;
+                let cached_max = store::max_uid(&conn, folder_id)?;
+                (folder_id, cached_max)
+            };
+            sync_imap::select(&mut session, sent_folder_name).await?;
+            let mut envelopes = if last_uid == 0 {
+                sync_imap::fetch_recent_envelopes(
+                    &mut session,
+                    status.exists,
+                    crate::sync::BACKFILL_BATCH_LIMIT,
+                )
+                .await?
+            } else {
+                let uid_set = format!("{}:*", last_uid + 1);
+                sync_imap::fetch_envelopes(&mut session, &uid_set).await?
+            };
+            envelopes.retain(|e| e.uid > last_uid);
+            if !envelopes.is_empty() {
+                let conn = self
+                    .db
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+                for env in &envelopes {
+                    crate::sync::upsert_envelope(&conn, folder_id, env)?;
+                }
+            }
+            Ok(Some(folder_id))
+        }
+        .await;
+
+        let _ = session.logout().await;
+
+        match refresh {
+            Ok(Some(folder_id)) => self.emit_messages_updated(folder_id),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::debug!(
+                    account_id = %account.id,
+                    folder = %sent_folder_name,
+                    error = %err,
+                    "Sent folder append succeeded, but tail refresh failed"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Trigger a background re-sync for the account that owns a folder.

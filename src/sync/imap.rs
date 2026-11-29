@@ -794,6 +794,11 @@ pub struct FetchedBody {
     pub html: Option<String>,
     pub to_addrs: Vec<String>,
     pub cc_addrs: Vec<String>,
+    /// Explicit `Reply-To` header addresses (empty when the message has no `Reply-To`).
+    pub reply_to_addrs: Vec<String>,
+    /// Ancestor RFC 5322 Message-IDs from `References` (or fallback `In-Reply-To`),
+    /// normalized with `<...>`.
+    pub references: Vec<String>,
     /// Attachment metadata (listed attachments and inline `cid:` parts).
     pub attachments: Vec<AttachmentMeta>,
 }
@@ -847,6 +852,8 @@ fn parse_body(parsed: &Message<'_>) -> FetchedBody {
         html,
         to_addrs: collect_addrs(parsed.to()),
         cc_addrs: collect_addrs(parsed.cc()),
+        reply_to_addrs: collect_addrs(parsed.reply_to()),
+        references: extract_references(parsed),
         attachments: extract_attachments(parsed),
     }
 }
@@ -1099,6 +1106,68 @@ pub async fn move_message(session: &mut ImapSession, uid: u32, target_mailbox: &
         .with_context(|| format!("UID COPY to {target_mailbox}"))?;
     mark_deleted(session, uid).await?;
     expunge_uid(session, uid, has_uidplus).await?;
+    Ok(())
+}
+
+/// Extract ancestor RFC 5322 Message-IDs for reply threading (RFC 5322 §3.6.4):
+/// prefer `References`, falling back to `In-Reply-To` when `References` is
+/// absent. `mail-parser`'s `parse_id` strips `<` and `>`, so each safe token is
+/// re-wrapped in angle brackets and deduplicated in order.
+fn extract_references(parsed: &Message<'_>) -> Vec<String> {
+    let from_refs = collect_message_ids(parsed.references());
+    if !from_refs.is_empty() {
+        return from_refs;
+    }
+    collect_message_ids(parsed.in_reply_to())
+}
+
+fn collect_message_ids(value: &mail_parser::HeaderValue<'_>) -> Vec<String> {
+    let raw: Vec<&str> = match value {
+        mail_parser::HeaderValue::Text(s) => vec![s.as_ref()],
+        mail_parser::HeaderValue::TextList(list) => list.iter().map(|s| s.as_ref()).collect(),
+        _ => Vec::new(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for token in raw {
+        if let Some(normalized) = normalize_message_id(token) {
+            if seen.insert(normalized.clone()) {
+                out.push(normalized);
+            }
+        }
+    }
+    out
+}
+
+/// Normalize one Message-ID token into `<id>`, rejecting empty or unsafe tokens.
+pub(crate) fn normalize_message_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(trimmed)
+        .trim();
+    if inner.is_empty()
+        || inner
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '<' || c == '>')
+    {
+        return None;
+    }
+    Some(format!("<{inner}>"))
+}
+
+/// Append a raw RFC 5322 message to a mailbox (e.g. `Sent` with `Some("(\\Seen)")`).
+pub async fn append_message(
+    session: &mut ImapSession,
+    mailbox: &str,
+    flags: Option<&str>,
+    raw: &[u8],
+) -> Result<()> {
+    session
+        .append(mailbox, flags, None, raw)
+        .await
+        .with_context(|| format!("APPEND to {mailbox}"))?;
     Ok(())
 }
 
@@ -1480,8 +1549,8 @@ fn is_tag_start(chars: &[char], idx: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        body_structure_has_real_attachment, compress_uid_set, decode_mime_words, deglue,
-        fetch_flags, fetch_older_envelopes, parse_body, recent_sequence_set,
+        append_message, body_structure_has_real_attachment, compress_uid_set, decode_mime_words,
+        deglue, fetch_flags, fetch_older_envelopes, parse_body, recent_sequence_set,
         replace_ascii_case_insensitive, select_older_uid_batch, snippet_for_body,
         snippet_from_text, tls_client_with_config, unquote_display_name, ClientConfig, ImapTls,
         RootCertStore, BODY_FETCH_QUERY, SNIPPET_MAX_CHARS,
@@ -2687,6 +2756,144 @@ mod tests {
             batch2.iter().map(|e| e.uid).collect::<Vec<_>>(),
             vec![10, 20, 21]
         );
+
+        session.logout().await.expect("logout");
+        server.await.expect("server task");
+    }
+
+    #[test]
+    fn parse_body_extracts_reply_to_and_full_references_chain() {
+        let raw = concat!(
+            "From: Bot <noreply@example.com>\r\n",
+            "Reply-To: Support Team <support@example.com>, backup@example.com\r\n",
+            "To: me@example.com\r\n",
+            "Message-ID: <leaf@example.com>\r\n",
+            "References: <root@example.com> <mid@example.com> <root@example.com>\r\n",
+            "In-Reply-To: <mid@example.com>\r\n",
+            "Subject: Ticket #42\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "Hello!\r\n"
+        );
+        let parsed = MessageParser::default()
+            .parse(raw.as_bytes())
+            .expect("parse");
+        let body = parse_body(&parsed);
+
+        assert_eq!(
+            body.reply_to_addrs,
+            vec!["Support Team <support@example.com>", "backup@example.com"]
+        );
+        assert_eq!(
+            body.references,
+            vec!["<root@example.com>", "<mid@example.com>"]
+        );
+    }
+
+    #[test]
+    fn parse_body_falls_back_to_in_reply_to_when_references_absent() {
+        let raw = concat!(
+            "From: Alice <alice@example.com>\r\n",
+            "To: me@example.com\r\n",
+            "Message-ID: <child@example.com>\r\n",
+            "In-Reply-To: <parent@example.com>\r\n",
+            "Subject: Re: Hi\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "Body\r\n"
+        );
+        let parsed = MessageParser::default()
+            .parse(raw.as_bytes())
+            .expect("parse");
+        let body = parse_body(&parsed);
+
+        assert!(body.reply_to_addrs.is_empty());
+        assert_eq!(body.references, vec!["<parent@example.com>"]);
+    }
+
+    #[tokio::test]
+    async fn append_message_sends_flags_and_literal_payload() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let (client_cfg, acceptor) = test_tls_pair();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let payload =
+            b"From: me@example.com\r\nTo: you@example.com\r\nSubject: Hi\r\n\r\nHello!\r\n";
+        let expected_payload = payload.to_vec();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut tls = BufReader::new(acceptor.accept(tcp).await.expect("tls accept"));
+
+            tls.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")
+                .await
+                .expect("greeting");
+            tls.flush().await.expect("flush");
+
+            // LOGIN
+            let mut line = String::new();
+            tls.read_line(&mut line).await.expect("login");
+            let tag = line.trim().split(' ').next().expect("tag");
+            tls.write_all(format!("{tag} OK logged in\r\n").as_bytes())
+                .await
+                .expect("ok login");
+            tls.flush().await.expect("flush");
+
+            // APPEND "Sent" (\Seen) {<len>}\r\n
+            line.clear();
+            tls.read_line(&mut line).await.expect("append cmd");
+            let mut parts = line.trim().splitn(2, ' ');
+            let tag = parts.next().expect("tag").to_string();
+            let cmd = parts.next().unwrap_or("");
+            let expected_cmd = format!(
+                "APPEND \"Sent Messages\" (\\Seen) {{{}}}",
+                expected_payload.len()
+            );
+            assert_eq!(cmd, expected_cmd);
+
+            tls.write_all(b"+ Ready for literal data\r\n")
+                .await
+                .expect("continue");
+            tls.flush().await.expect("flush");
+
+            let mut received = vec![0u8; expected_payload.len()];
+            tls.read_exact(&mut received).await.expect("literal bytes");
+            assert_eq!(received, expected_payload);
+
+            // Trailing CRLF terminating APPEND command.
+            let mut crlf = [0u8; 2];
+            tls.read_exact(&mut crlf).await.expect("trailing crlf");
+            assert_eq!(&crlf, b"\r\n");
+
+            tls.write_all(format!("{tag} OK APPEND completed\r\n").as_bytes())
+                .await
+                .expect("ok append");
+            tls.flush().await.expect("flush");
+
+            // LOGOUT
+            line.clear();
+            tls.read_line(&mut line).await.expect("logout");
+            let tag = line.trim().split(' ').next().expect("tag");
+            tls.write_all(format!("* BYE bye\r\n{tag} OK logout\r\n").as_bytes())
+                .await
+                .expect("ok logout");
+            tls.flush().await.expect("flush");
+        });
+
+        let client = tls_client_with_config("localhost", port, ImapTls::Implicit, client_cfg)
+            .await
+            .expect("client");
+        let mut session = client
+            .login("alice", "secret")
+            .await
+            .map_err(|(e, _)| e)
+            .expect("login");
+
+        append_message(&mut session, "Sent Messages", Some("(\\Seen)"), payload)
+            .await
+            .expect("append");
 
         session.logout().await.expect("logout");
         server.await.expect("server task");

@@ -101,6 +101,8 @@ CREATE TABLE IF NOT EXISTS messages (
   from_addr TEXT NOT NULL DEFAULT '',
   to_addrs TEXT NOT NULL DEFAULT '[]',
   cc_addrs TEXT NOT NULL DEFAULT '[]',
+  reply_to_addrs TEXT NOT NULL DEFAULT '[]',
+  references_hdr TEXT NOT NULL DEFAULT '[]',
   date TEXT NOT NULL,
   snippet TEXT NOT NULL DEFAULT '',
   seen INTEGER NOT NULL DEFAULT 0,
@@ -167,6 +169,20 @@ CREATE INDEX IF NOT EXISTS idx_shipments_message ON shipments(message_id);
             [],
         )
         .context("marking existing cached bodies")?;
+    }
+    if !message_column_exists(conn, "reply_to_addrs")? {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN reply_to_addrs TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )
+        .context("adding message reply_to_addrs column")?;
+    }
+    if !message_column_exists(conn, "references_hdr")? {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN references_hdr TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )
+        .context("adding message references_hdr column")?;
     }
 
     if !folder_column_exists(conn, "history_complete")? {
@@ -318,6 +334,9 @@ pub struct MessageUpsert {
 pub struct ReplyMetadata {
     pub account_id: String,
     pub message_id: Option<String>,
+    /// Ancestor RFC 5322 Message-IDs parsed from the message's `References`
+    /// (or fallback `In-Reply-To`) header, normalized with `<...>`.
+    pub references: Vec<String>,
 }
 
 /// A body prefetch target from the bounded inbox working set.
@@ -855,19 +874,21 @@ pub fn message_action_context(
     .context("reading message action context")
 }
 
-/// Resolve the account and RFC Message-ID for a local message row.
+/// Resolve the account, RFC Message-ID, and ancestor References for a local message row.
 pub fn get_reply_metadata(
     conn: &Connection,
     local_message_id: i64,
 ) -> Result<Option<ReplyMetadata>> {
     conn.query_row(
-        "SELECT f.account_id, m.message_id \
+        "SELECT f.account_id, m.message_id, m.references_hdr \
          FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1",
         params![local_message_id],
         |r| {
+            let refs_json: String = r.get(2)?;
             Ok(ReplyMetadata {
                 account_id: r.get(0)?,
                 message_id: r.get(1)?,
+                references: serde_json::from_str(&refs_json).unwrap_or_default(),
             })
         },
     )
@@ -882,24 +903,27 @@ pub struct CachedBody {
     pub html: Option<String>,
     pub to_addrs: Vec<String>,
     pub cc_addrs: Vec<String>,
+    pub reply_to_addrs: Vec<String>,
     pub cached: bool,
 }
 
 /// Read cached body columns for a message (body parts may be `None`).
 pub fn get_body(conn: &Connection, message_id: i64) -> Result<Option<CachedBody>> {
     conn.query_row(
-        "SELECT body_text, body_html, to_addrs, cc_addrs, body_cached \
+        "SELECT body_text, body_html, to_addrs, cc_addrs, reply_to_addrs, body_cached \
          FROM messages WHERE id = ?1",
         params![message_id],
         |r| {
             let to_json: String = r.get(2)?;
             let cc_json: String = r.get(3)?;
+            let reply_to_json: String = r.get(4)?;
             Ok(CachedBody {
                 text: r.get(0)?,
                 html: r.get(1)?,
                 to_addrs: serde_json::from_str(&to_json).unwrap_or_default(),
                 cc_addrs: serde_json::from_str(&cc_json).unwrap_or_default(),
-                cached: r.get::<_, i64>(4)? != 0,
+                reply_to_addrs: serde_json::from_str(&reply_to_json).unwrap_or_default(),
+                cached: r.get::<_, i64>(5)? != 0,
             })
         },
     )
@@ -907,22 +931,39 @@ pub fn get_body(conn: &Connection, message_id: i64) -> Result<Option<CachedBody>
     .context("reading cached body")
 }
 
-/// Persist fetched body parts for a message.
-pub fn set_body(
-    conn: &Connection,
-    message_id: i64,
-    text: Option<&str>,
-    html: Option<&str>,
-    to_addrs: &[String],
-    cc_addrs: &[String],
-    snippet: Option<&str>,
-) -> Result<()> {
-    let to_json = serde_json::to_string(to_addrs).unwrap_or_else(|_| "[]".into());
-    let cc_json = serde_json::to_string(cc_addrs).unwrap_or_else(|_| "[]".into());
+/// Fetched body fields persisted by [`set_body`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BodyUpdate<'a> {
+    pub text: Option<&'a str>,
+    pub html: Option<&'a str>,
+    pub to_addrs: &'a [String],
+    pub cc_addrs: &'a [String],
+    pub reply_to_addrs: &'a [String],
+    pub references: &'a [String],
+    pub snippet: Option<&'a str>,
+}
+
+/// Persist fetched body parts and parsed headers for a message.
+pub fn set_body(conn: &Connection, message_id: i64, update: &BodyUpdate<'_>) -> Result<()> {
+    let to_json = serde_json::to_string(update.to_addrs).unwrap_or_else(|_| "[]".into());
+    let cc_json = serde_json::to_string(update.cc_addrs).unwrap_or_else(|_| "[]".into());
+    let reply_to_json =
+        serde_json::to_string(update.reply_to_addrs).unwrap_or_else(|_| "[]".into());
+    let refs_json = serde_json::to_string(update.references).unwrap_or_else(|_| "[]".into());
     conn.execute(
         "UPDATE messages SET body_text = ?1, body_html = ?2, to_addrs = ?3, cc_addrs = ?4, \
-         snippet = COALESCE(?5, snippet), body_cached = 1 WHERE id = ?6",
-        params![text, html, to_json, cc_json, snippet, message_id],
+         reply_to_addrs = ?5, references_hdr = ?6, snippet = COALESCE(?7, snippet), \
+         body_cached = 1 WHERE id = ?8",
+        params![
+            update.text,
+            update.html,
+            to_json,
+            cc_json,
+            reply_to_json,
+            refs_json,
+            update.snippet,
+            message_id
+        ],
     )
     .context("storing body")?;
     Ok(())
@@ -1561,6 +1602,34 @@ mod tests {
             Some(ReplyMetadata {
                 account_id: "account".into(),
                 message_id: Some("<parent@example.com>".into()),
+                references: Vec::new(),
+            })
+        );
+
+        let reply_to = vec!["Support <support@example.com>".into()];
+        let refs = vec!["<root@example.com>".into(), "<mid@example.com>".into()];
+        set_body(
+            &conn,
+            local_id,
+            &BodyUpdate {
+                text: Some("hello"),
+                reply_to_addrs: &reply_to,
+                references: &refs,
+                ..Default::default()
+            },
+        )
+        .expect("cache body with reply-to and references");
+
+        let body = get_body(&conn, local_id)
+            .expect("read body")
+            .expect("message exists");
+        assert_eq!(body.reply_to_addrs, reply_to);
+        assert_eq!(
+            get_reply_metadata(&conn, local_id).expect("read metadata after set_body"),
+            Some(ReplyMetadata {
+                account_id: "account".into(),
+                message_id: Some("<parent@example.com>".into()),
+                references: refs,
             })
         );
     }
@@ -1604,7 +1673,7 @@ mod tests {
         assert!(candidates.iter().all(|candidate| candidate.uid != 6));
 
         let empty_id = ids[1];
-        set_body(&conn, empty_id, None, None, &[], &[], None).expect("cache empty body");
+        set_body(&conn, empty_id, &BodyUpdate::default()).expect("cache empty body");
         let cached = get_body(&conn, empty_id)
             .expect("read body")
             .expect("message exists");
@@ -2043,15 +2112,15 @@ mod tests {
         set_body(
             &conn,
             stale_id,
-            Some(entity_text),
-            None,
-            &[],
-            &[],
-            // Simulate the old logic having stored a padded snippet. The
-            // "staletoken" marker lets the FTS assertion below prove the
-            // snippet column was re-indexed without colliding with the
-            // body_text column (which legitimately keeps the raw entities).
-            Some("staletoken A Message From Our Team &zwnj; &zwnj; Real update here"),
+            &BodyUpdate {
+                text: Some(entity_text),
+                // Simulate the old logic having stored a padded snippet. The
+                // "staletoken" marker lets the FTS assertion below prove the
+                // snippet column was re-indexed without colliding with the
+                // body_text column (which legitimately keeps the raw entities).
+                snippet: Some("staletoken A Message From Our Team &zwnj; &zwnj; Real update here"),
+                ..Default::default()
+            },
         )
         .expect("cache body with stale snippet");
 
@@ -2059,14 +2128,15 @@ mod tests {
         let fresh_text = "Hi team, quick update on the roadmap for next week.";
         let fresh_id =
             insert_searchable(&conn, folder_id, 2, "Roadmap", "PM", "pm@example.com", "");
+        let fresh_snippet = snippet_for_body(Some(fresh_text), None);
         set_body(
             &conn,
             fresh_id,
-            Some(fresh_text),
-            None,
-            &[],
-            &[],
-            snippet_for_body(Some(fresh_text), None).as_deref(),
+            &BodyUpdate {
+                text: Some(fresh_text),
+                snippet: fresh_snippet.as_deref(),
+                ..Default::default()
+            },
         )
         .expect("cache body with current snippet");
 
@@ -2374,11 +2444,11 @@ mod tests {
         set_body(
             &conn,
             id,
-            Some("the asparagus harvest was excellent"),
-            None,
-            &[],
-            &[],
-            Some("the asparagus harvest"),
+            &BodyUpdate {
+                text: Some("the asparagus harvest was excellent"),
+                snippet: Some("the asparagus harvest"),
+                ..Default::default()
+            },
         )
         .expect("set body");
 
@@ -2410,11 +2480,11 @@ mod tests {
         set_body(
             &conn,
             id,
-            Some("Big Sale! View in browser"),
-            None,
-            &[],
-            &[],
-            Some("Big Sale! View in browser"),
+            &BodyUpdate {
+                text: Some("Big Sale! View in browser"),
+                snippet: Some("Big Sale! View in browser"),
+                ..Default::default()
+            },
         )
         .expect("set body");
         assert_eq!(read_snippet(id), "Big Sale! View in browser");
@@ -2598,6 +2668,14 @@ INSERT INTO messages (folder_id, uid, date) VALUES (2, 2, '2026-07-11T00:00:00Z'
         .expect("seed pre-migration schema");
 
         init_schema(&conn).expect("migrate schema");
+
+        // Verify reply_to_addrs and references_hdr columns were added and default to empty.
+        assert!(message_column_exists(&conn, "reply_to_addrs").expect("check reply_to_addrs"));
+        assert!(message_column_exists(&conn, "references_hdr").expect("check references_hdr"));
+        let migrated_meta = get_reply_metadata(&conn, 1)
+            .expect("read migrated metadata")
+            .expect("message 1 exists");
+        assert!(migrated_meta.references.is_empty());
 
         let f1 = get_folder(&conn, 1).expect("f1").expect("exists");
         assert_eq!(f1.cached_count, 2);

@@ -298,6 +298,7 @@ pub fn state() -> Ui {
         text: Some("Your order has shipped.".into()),
         to_addrs: vec!["harry@pluscosmic.dev".into()],
         cc_addrs: Vec::new(),
+        reply_to_addrs: Vec::new(),
         attachments: vec![AttachmentInfo {
             id: 1,
             filename: "invoice-114-5521.pdf".into(),

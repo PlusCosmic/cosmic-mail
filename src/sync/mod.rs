@@ -602,7 +602,7 @@ async fn sync_folder_uids(
 }
 
 /// Persist one fetched IMAP envelope into `messages` without touching cached bodies.
-fn upsert_envelope(
+pub(crate) fn upsert_envelope(
     conn: &rusqlite::Connection,
     folder_id: i64,
     env: &imap::EnvelopeSummary,
@@ -747,11 +747,15 @@ async fn prefetch_message_bodies(db: &Db, folder_id: i64, session: &mut imap::Im
         if let Err(err) = store::set_body(
             &conn,
             candidate.id,
-            body.text.as_deref(),
-            body.html.as_deref(),
-            &body.to_addrs,
-            &body.cc_addrs,
-            snippet.as_deref(),
+            &store::BodyUpdate {
+                text: body.text.as_deref(),
+                html: body.html.as_deref(),
+                to_addrs: &body.to_addrs,
+                cc_addrs: &body.cc_addrs,
+                reply_to_addrs: &body.reply_to_addrs,
+                references: &body.references,
+                snippet: snippet.as_deref(),
+            },
         ) {
             tracing::warn!(message_id = candidate.id, error = %err, "could not cache prefetched body");
             continue;

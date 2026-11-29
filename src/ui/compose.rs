@@ -120,10 +120,11 @@ fn unique_addresses<'a>(
 
 /// The compose seed for replying (or replying all) to `message`.
 ///
-/// Replies to the sender, or — for mail the account itself sent — to the
-/// original recipients. Reply-all adds the other recipients as Cc. The
-/// account's own address is never a recipient, and addresses are deduplicated
-/// by mailbox. A text body is quoted under an attribution line.
+/// Replies to the explicit `Reply-To` addresses when present (falling back to
+/// the sender), or — for mail the account itself sent — to the original
+/// recipients. Reply-all adds the other recipients as Cc. The account's own
+/// address is never a recipient, and addresses are deduplicated by mailbox. A
+/// text body is quoted under an attribution line.
 pub fn reply_seed(
     message: &MessageSummary,
     body: &MessageBody,
@@ -138,6 +139,7 @@ pub fn reply_seed(
     let excluded: HashSet<String> = HashSet::from([own.clone()]);
     let sender_is_own = mailbox_key(&sender) == own;
     let original_to = unique_addresses(&body.to_addrs, &excluded);
+    let reply_to_targets = unique_addresses(&body.reply_to_addrs, &excluded);
     let sender_list = if sender.is_empty() {
         Vec::new()
     } else {
@@ -145,6 +147,8 @@ pub fn reply_seed(
     };
     let to_addrs = if sender_is_own {
         original_to
+    } else if !reply_to_targets.is_empty() {
+        reply_to_targets
     } else {
         unique_addresses(&sender_list, &excluded)
     };
@@ -221,6 +225,7 @@ mod tests {
             text: Some("Original body".into()),
             to_addrs: vec!["Me <me@example.com>".into(), "other@example.com".into()],
             cc_addrs: vec!["OTHER@example.com".into(), "copy@example.com".into()],
+            reply_to_addrs: Vec::new(),
             attachments: Vec::new(),
         }
     }
@@ -268,5 +273,49 @@ mod tests {
         assert!(seed.body_text.contains("On then, Jane Doe wrote:"));
         assert!(seed.cc_addrs.is_empty());
         assert_eq!(seed.reply_to_message_id, Some(7));
+    }
+
+    #[test]
+    fn honours_reply_to_on_reply_and_reply_all() {
+        let mut b = body();
+        b.reply_to_addrs = vec![
+            "Support <support@example.com>".into(),
+            "Me <me@example.com>".into(),
+            "other@example.com".into(),
+        ];
+
+        let reply = reply_seed(&message(), &b, &account(), false, "then");
+        assert_eq!(
+            reply.to_addrs,
+            vec!["Support <support@example.com>", "other@example.com"]
+        );
+        assert!(reply.cc_addrs.is_empty());
+
+        let reply_all = reply_seed(&message(), &b, &account(), true, "then");
+        assert_eq!(
+            reply_all.to_addrs,
+            vec!["Support <support@example.com>", "other@example.com"]
+        );
+        // `other@example.com` is already in To via Reply-To, so Cc only gets `copy@example.com`.
+        assert_eq!(reply_all.cc_addrs, vec!["copy@example.com"]);
+    }
+
+    #[test]
+    fn falls_back_to_sender_when_reply_to_only_names_self() {
+        let mut b = body();
+        b.reply_to_addrs = vec!["Me <me@example.com>".into()];
+        let reply = reply_seed(&message(), &b, &account(), false, "then");
+        assert_eq!(reply.to_addrs, vec!["jane@example.com"]);
+    }
+
+    #[test]
+    fn sent_mail_ignores_own_reply_to_and_targets_original_recipients() {
+        let mut sent = message();
+        sent.from_name = "Me".into();
+        sent.from_addr = "me@example.com".into();
+        let mut b = body();
+        b.reply_to_addrs = vec!["alias@example.com".into()];
+        let seed = reply_seed(&sent, &b, &account(), false, "then");
+        assert_eq!(seed.to_addrs, vec!["other@example.com"]);
     }
 }
