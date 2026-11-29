@@ -102,6 +102,7 @@ interface MessageBody {
   text: string | null;
   toAddrs: string[];
   ccAddrs: string[];
+  replyToAddrs: string[];     // explicit Reply-To header addresses, empty when none
   attachments: AttachmentInfo[];  // parsed from the body; empty until the body is cached
 }
 
@@ -272,6 +273,8 @@ CREATE TABLE IF NOT EXISTS messages (
   from_addr TEXT NOT NULL DEFAULT '',
   to_addrs TEXT NOT NULL DEFAULT '[]',        -- JSON array
   cc_addrs TEXT NOT NULL DEFAULT '[]',
+  reply_to_addrs TEXT NOT NULL DEFAULT '[]',  -- JSON array; explicit Reply-To parsed with the body
+  references_hdr TEXT NOT NULL DEFAULT '[]',  -- JSON array of RFC 5322 <msg-id> tokens parsed with the body
   date TEXT NOT NULL,                         -- RFC 3339
   snippet TEXT NOT NULL DEFAULT '',
   seen INTEGER NOT NULL DEFAULT 0,
@@ -603,20 +606,33 @@ files separately, so a release can lack this platform's file.
 
 - The first compose implementation sends plain-text messages. `send_message` requires at least one
   valid To/Cc/Bcc mailbox and builds all address and message headers with lettre; the UI never
-  supplies raw headers or SMTP credentials.
+  supplies raw headers or SMTP credentials. Every outgoing message gets a generated RFC 5322
+  `Message-ID` (`<uuid@sender-domain>`) so the SMTP-delivered copy and any IMAP `Sent` copy share
+  the same identity without leaking the local machine hostname.
 - The selected account supplies the From mailbox and SMTP configuration. Password accounts reuse
   their keyring-held IMAP password with SMTP `PLAIN`/`LOGIN`; Gmail obtains an access token through
   `auth/oauth.rs` and uses lettre's `XOAUTH2` mechanism with the raw token (lettre constructs and
   base64-encodes the SASL response).
 - SMTP is always encrypted: port 465 uses implicit TLS; every other configured submission port uses
   required STARTTLS. There is no plaintext or opportunistic-TLS fallback.
+- Reply seeding (`ui/compose.rs`) honours explicit `Reply-To` addresses (`MessageBody.replyToAddrs`)
+  when replying to incoming mail; for mail sent by the account itself (or when `Reply-To` only names
+  the account's own address), it falls back to the original recipients / sender as before. Reply-All
+  deduplicates `To`/`Cc` against `Reply-To` and the account's own address.
 - For replies, `replyToMessageId` is a local SQLite rowid. The backend verifies that the cached
-  message belongs to the sending account, resolves its RFC 5322 `message_id`, and, when present,
-  writes it as both `In-Reply-To` and the initial `References` value. The command omits both headers
-  if the source message has no cached Message-ID. A full pre-existing References chain is not cached
-  yet, so this initial implementation threads against the direct parent.
-- SMTP acceptance completes the command. Providers such as Gmail normally copy SMTP submissions to
-  Sent themselves; Cosmic Mail does not locally insert or IMAP-APPEND the outgoing message.
+  message belongs to the sending account, resolves its RFC 5322 `message_id` and cached
+  `references_hdr` chain (populated from the parent's `References` header, or `In-Reply-To` when
+  `References` is absent, per RFC 5322 §3.6.4), and writes `In-Reply-To` (direct parent) and the
+  full deduplicated `References` chain (`<ancestors...> <parent>`), normalizing angle brackets and
+  filtering any unsafe/CR/LF values. Overlong chains are capped (retaining the thread root plus the
+  most recent ancestors).
+- After SMTP acceptance, generic IMAP accounts (`AccountKind::Imap`) best-effort `APPEND` the
+  formatted RFC 5322 message (`Bcc` already stripped, `\Seen` flag set) to the account's `sent`-role
+  folder when one exists, and refresh that folder's tail so the new sent copy appears with its real
+  server UID (never a fabricated local row). `AccountKind::Gmail` is skipped because Gmail's SMTP
+  automatically saves submissions to `[Gmail]/Sent Mail`. Because the message has already been
+  accepted for delivery, an append or refresh failure is logged (`warn`) and never fails
+  `send_message` (avoiding duplicate sends).
 
 ## Message actions (backend.rs + sync/imap.rs)
 

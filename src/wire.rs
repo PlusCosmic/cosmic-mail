@@ -145,6 +145,7 @@ pub struct MessageBody {
     pub text: Option<String>,
     pub to_addrs: Vec<String>,
     pub cc_addrs: Vec<String>,
+    pub reply_to_addrs: Vec<String>,
     pub attachments: Vec<AttachmentInfo>,
 }
 
