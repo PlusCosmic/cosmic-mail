@@ -69,7 +69,7 @@ use async_imap::types::UnsolicitedResponse;
 use crate::accounts::Account;
 use crate::backend::{shipment_insert, Db};
 use crate::events::{AppEvent, Events};
-use crate::notifications::{self, NewMail};
+use crate::notifications::{self, ActionHandler, NewMail};
 use crate::shipments;
 use crate::store::{self, FolderRole, MessageUpsert};
 
@@ -122,14 +122,16 @@ pub enum SyncState {
 /// Owns per-account sync task handles so they can be aborted on removal.
 pub struct SyncManager {
     runtime: tokio::runtime::Handle,
+    on_notification_action: ActionHandler,
     handles: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
 }
 
 impl SyncManager {
     /// Create an empty manager whose tasks run on `runtime`.
-    pub fn new(runtime: tokio::runtime::Handle) -> Self {
+    pub fn new(runtime: tokio::runtime::Handle, on_notification_action: ActionHandler) -> Self {
         SyncManager {
             runtime,
+            on_notification_action,
             handles: Mutex::new(HashMap::new()),
         }
     }
@@ -141,8 +143,9 @@ impl SyncManager {
             existing.abort();
         }
         let id = account.id.clone();
+        let on_action = self.on_notification_action.clone();
         let handle = self.runtime.spawn(async move {
-            account_loop(events, db, account).await;
+            account_loop(events, on_action, db, account).await;
         });
         handles.insert(id, handle);
     }
@@ -173,14 +176,14 @@ fn emit_state(
 }
 
 /// Top-level per-account loop with error backoff.
-async fn account_loop(events: Events, db: Db, account: Account) {
+async fn account_loop(events: Events, on_action: ActionHandler, db: Db, account: Account) {
     let span = tracing::info_span!("account_sync", account = %account.email);
     let _guard = span.enter();
     let mut backoff = BACKOFF_MIN;
     let mut first_run = true;
 
     loop {
-        match run_once(&events, &db, &account, first_run).await {
+        match run_once(&events, &on_action, &db, &account, first_run).await {
             Ok(()) => {
                 backoff = BACKOFF_MIN;
                 first_run = false;
@@ -210,7 +213,13 @@ async fn account_loop(events: Events, db: Db, account: Account) {
 /// IDLE every [`IDLE_REISSUE_INTERVAL`] without ending the cycle, until the
 /// full-resync deadline (or a dead connection) ends the cycle, so the caller
 /// reconnects fresh and sweeps every folder again.
-async fn run_once(events: &Events, db: &Db, account: &Account, initial: bool) -> Result<()> {
+async fn run_once(
+    events: &Events,
+    on_action: &ActionHandler,
+    db: &Db,
+    account: &Account,
+    initial: bool,
+) -> Result<()> {
     // Real work is about to start: connect, discover folders, fetch/upsert
     // envelopes, prefetch bodies. Report Syncing for exactly this span, not for
     // the IDLE waits that follow (see Idle emissions below).
@@ -240,6 +249,7 @@ async fn run_once(events: &Events, db: &Db, account: &Account, initial: bool) ->
         }
         sync_folder_uids(
             events,
+            on_action,
             db,
             account,
             folder_id,
@@ -305,6 +315,7 @@ async fn run_once(events: &Events, db: &Db, account: &Account, initial: bool) ->
         // even during the account's first connection.
         sync_folder_uids(
             events,
+            on_action,
             db,
             account,
             inbox_id,
@@ -450,6 +461,7 @@ enum ReconcileScope {
 #[allow(clippy::too_many_arguments)]
 async fn sync_folder_uids(
     events: &Events,
+    on_action: &ActionHandler,
     db: &Db,
     account: &Account,
     folder_id: i64,
@@ -485,7 +497,7 @@ async fn sync_folder_uids(
     let mut notify_list: Vec<NewMail> = Vec::new();
     let mut highest_uid = last_uid;
 
-    {
+    let can_archive = {
         let conn = db.lock().expect("db poisoned");
         for env in &envelopes {
             let id = upsert_envelope(&conn, folder_id, env)?;
@@ -509,6 +521,7 @@ async fn sync_folder_uids(
 
             if !initial && role == FolderRole::Inbox && env.uid > last_seen_uid && !env.seen {
                 notify_list.push(NewMail {
+                    message_id: id,
                     from_name: env.from_name.clone(),
                     subject: env.subject.clone(),
                 });
@@ -526,7 +539,9 @@ async fn sync_folder_uids(
         if role == FolderRole::Inbox {
             store::set_last_seen_uid(&conn, folder_id, highest_uid)?;
         }
-    }
+        !notify_list.is_empty()
+            && store::find_folder_by_role(&conn, &account.id, FolderRole::Archive)?.is_some()
+    };
 
     if !envelopes.is_empty() {
         // Emit and notify immediately; flag reconciliation and body prefetch
@@ -540,7 +555,14 @@ async fn sync_folder_uids(
 
         if !notify_list.is_empty() {
             let sound = crate::settings::load_settings().notification_sound;
-            notifications::notify_new_mail(events, &account.email, &notify_list, sound);
+            notifications::notify_new_mail(
+                events,
+                on_action,
+                &account.email,
+                &notify_list,
+                can_archive,
+                sound,
+            );
         }
     }
 

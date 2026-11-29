@@ -23,14 +23,17 @@ that draws its own borders (applies on the next start).
 New mail in an inbox raises a notification on every platform. Notifications are
 deduplicated with a per-folder high-water mark and suppressed during an account's first
 sync; more than three new messages in one sync pass are combined into a summary.
-Settings → Notifications has **Play a sound for new mail** (on by default; only the
-first notification of a batch sounds) and **Send a test notification**.
+Single-message notifications offer **Mark read** and **Archive** (when the account has an
+archive folder) so routine triage works without opening the window; summary (>3) and test
+notifications are click-to-focus only. Settings → Notifications has **Play a sound for new
+mail** (on by default; only the first notification of a batch sounds) and **Send a test
+notification**.
 
-| | delivered through | sound | click |
+| | delivered through | sound | click & actions |
 |---|---|---|---|
-| **macOS** | Notification Center, as the `Cosmic Mail.app` bundle (`dev.pluscosmic.mail`); allow or mute it under System Settings → Notifications | the system alert sound | shows the window (reopening it if closed) and brings the app forward |
-| **Windows** | a toast under the AppUserModelID `dev.pluscosmic.mail`, labelled Cosmic Mail; allow or mute it under Settings → System → Notifications. The installer's Start-menu shortcut carries the id, and the app registers it for the current user on its first notification, so the portable zip is named too | the "Mail" toast sound | while the toast is on screen: shows the window (reopening it if closed) and brings it forward |
-| **Linux** | the freedesktop notification interface (any daemon: mako, dunst, GNOME, KDE, ...), app name `Cosmic Mail` plus a desktop-entry hint, so per-app daemon rules work | the `message-new-email` sound-name hint; daemons that play sounds honour it (mako doesn't, but an `on-notify` rule can) | shows and focuses the existing window |
+| **macOS** | Notification Center, as the `Cosmic Mail.app` bundle (`dev.pluscosmic.mail`); allow or mute it under System Settings → Notifications | the system alert sound | click shows the window (reopening it if closed) and brings the app forward; **Options** menu offers **Mark read** and **Archive** |
+| **Windows** | a toast under the AppUserModelID `dev.pluscosmic.mail`, labelled Cosmic Mail; allow or mute it under Settings → System → Notifications. The installer's Start-menu shortcut carries the id, and the app registers it for the current user on its first notification, so the portable zip is named too | the "Mail" toast sound | while the toast is on screen: click shows the window (reopening it if closed) and brings it forward; toast buttons offer **Mark read** and **Archive** |
+| **Linux** | the freedesktop notification interface (any daemon: mako, dunst, GNOME, KDE, ...), app name `Cosmic Mail` plus a desktop-entry hint, so per-app daemon rules work | the `message-new-email` sound-name hint; daemons that play sounds honour it (mako doesn't, but an `on-notify` rule can) | click shows and focuses the existing window; action buttons offer **Mark read** and **Archive** |
 
 ## Background process
 

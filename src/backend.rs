@@ -64,13 +64,35 @@ impl Backend {
     /// Build the backend over an open database. `runtime` hosts sync tasks and
     /// async operations; `events` receives every backend event.
     pub fn new(conn: Connection, events: Events, runtime: tokio::runtime::Handle) -> Arc<Self> {
-        Arc::new(Backend {
-            db: Arc::new(Mutex::new(conn)),
-            sync: SyncManager::new(runtime.clone()),
-            events,
-            runtime,
-            updates: Mutex::new(UpdateState::default()),
-            installing: tokio::sync::Mutex::new(()),
+        Arc::new_cyclic(|weak: &std::sync::Weak<Backend>| {
+            let weak = weak.clone();
+            let action_runtime = runtime.clone();
+            let on_action: crate::notifications::ActionHandler = Arc::new(move |action| {
+                let Some(backend) = weak.upgrade() else {
+                    return;
+                };
+                action_runtime.spawn(async move {
+                    let result = match action {
+                        crate::notifications::TriageAction::MarkRead(id) => {
+                            backend.mark_read(id, true).await
+                        }
+                        crate::notifications::TriageAction::Archive(id) => {
+                            backend.archive_message(id).await
+                        }
+                    };
+                    if let Err(err) = result {
+                        tracing::warn!(?action, error = %err, "notification triage action failed");
+                    }
+                });
+            });
+            Backend {
+                db: Arc::new(Mutex::new(conn)),
+                sync: SyncManager::new(runtime.clone(), on_action),
+                events,
+                runtime,
+                updates: Mutex::new(UpdateState::default()),
+                installing: tokio::sync::Mutex::new(()),
+            }
         })
     }
 

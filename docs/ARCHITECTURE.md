@@ -370,17 +370,26 @@ Global preferences (non-secret) live in `$XDG_CONFIG_HOME/cosmic-mail/settings.j
     during an account's initial sync.
   - Sound: when `Settings.notificationSound` is on, the batch's first notification plays the
     platform's new-mail sound; the rest are silent.
-  - A click emits `AppEvent::Activate`: the shell shows and focuses the window through
+  - A body click emits `AppEvent::Activate`: the shell shows and focuses the window through
     Rune's `AppHandle::open` (reopening it if closed), then, on Linux under Hyprland only,
     follows it with the fixed-argument `hyprctl dispatch focuswindow class:^(cosmic-mail)$`
     fallback, because Wayland focus-stealing prevention can ignore a background focus
     request. Never invoke this through a shell or interpolate notification/message content
     into the command.
+  - Triage actions (every platform): single-message new-mail notifications attach **Mark read**
+    (`mark-read`) and, when the account has an `Archive` role folder, **Archive** (`archive`),
+    in that order (putting `Mark read` first avoids accidental archiving if macOS's `Options`
+    button is clicked directly without choosing a dropdown item). Summary (>3) and test
+    notifications carry no triage actions (click-to-focus only). Invoking a triage action runs
+    `Backend::mark_read(id, true)` or `Backend::archive_message(id)` on the backend's tokio
+    runtime without opening or focusing the window, updates SQLite and unread counts, and
+    emits `AppEvent::MessagesUpdated`. Failures are logged (`warn`) without raising the window.
 - Linux: plain freedesktop D-Bus notifications, for any notification daemon:
   - `appname("Cosmic Mail")` — daemons that rule per app name (mako, dunst) can theme or
     script it.
   - `.hint(Hint::DesktopEntry("dev.pluscosmic.mail".into()))` — icon + association.
-  - a `default` action, waited on by a thread per notification (`wait_for_response`).
+  - a `default` action (body click) plus `mark-read` / `archive` actions on single-message
+    toasts, waited on by a thread per notification (`wait_for_response`).
   - sound: the `message-new-email` sound-name hint when it sounds, else `suppress-sound`.
     Daemons that play sounds honour it; mako plays none itself (an `on-notify=exec …` rule
     in an `[app-name="Cosmic Mail"]` block can).
@@ -388,11 +397,13 @@ Global preferences (non-secret) live in `$XDG_CONFIG_HOME/cosmic-mail/settings.j
   (`notify_rust::set_application`, once, before the first one) so notifications carry the
   app's name and icon and are controlled under its System Settings entry; this needs the
   installed `Cosmic Mail.app` (Launch Services), else they post as another app. Sound is
-  `NSUserNotificationDefaultSoundName`. The click: each notification's own thread waits for
-  it (`wait_for_response`; the delegate callback arrives on the main run loop Rune's loop
-  pumps). A notification left in Notification Center keeps its thread waiting until clicked
-  or cleared, so at most 32 wait at once; past that a notification posts fire-and-forget (a
-  click still activates the app, but cannot reopen a closed window).
+  `NSUserNotificationDefaultSoundName`. Single-message notifications expose the triage actions
+  via macOS's native `Options` dropdown (or single button when there is no archive folder);
+  body clicks return `Default` without a `default` action. Each notification's own thread waits
+  for a response (`wait_for_response`; the delegate callback arrives on the main run loop
+  Rune's loop pumps). A notification left in Notification Center keeps its thread waiting until
+  clicked or cleared, so at most 32 wait at once; past that a notification posts fire-and-forget
+  (a click still activates the app, but cannot reopen a closed window or run triage actions).
 - Windows: a toast posted under the AppUserModelID `dev.pluscosmic.mail`
   (`Notification::app_id`; without it `notify-rust` falls back to PowerShell's id and the
   toast reads Windows PowerShell). The id is the installer's Start-menu shortcut
@@ -401,11 +412,12 @@ Global preferences (non-secret) live in `$XDG_CONFIG_HOME/cosmic-mail/settings.j
   `IconUri` = `icon.png` beside the exe when present) with `reg.exe` (fixed arguments, no
   shell), once per process, so the portable zip, which has no shortcut, is named too; the
   uninstaller removes the key. Never change the id: Windows keeps the user's notification
-  settings under it. Sound `Mail`. The click: as on macOS, each toast's own thread waits
-  (`wait_for_response` on the toast's `Activated`/`Dismissed` events), sharing the same cap
-  of 32 waiting threads. A toast that leaves the screen reports `Dismissed` and ends its
-  thread, so a click from Action Center later does not reach the running process (that
-  would need a COM activator).
+  settings under it. Sound `Mail`. Single-message toasts render **Mark read** and **Archive**
+  as native toast buttons (`<action>`), while body clicks return `Default`. As on macOS, each
+  toast's own thread waits (`wait_for_response` on the toast's `Activated`/`Dismissed` events),
+  sharing the same cap of 32 waiting threads. A toast that leaves the screen reports
+  `Dismissed` and ends its thread, so clicks or action buttons from Action Center later do not
+  reach the running process (that would need a COM activator).
 - Theme: the UI's colours, fonts and type come from `rune-theme-foundation`
   (PlusCosmic/ui-foundation, generated from `@pluscosmic/ui`'s `tokens.css`). `ui::theme::Palette`
   names the foundation's tokens by the roles the views use (`bg`, `fg`, `muted` = `fg-soft`,

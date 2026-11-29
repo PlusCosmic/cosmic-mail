@@ -1,15 +1,19 @@
 //! Desktop notifications via `notify-rust` on Windows, macOS and Linux.
 //!
+//! Clicking a notification's body emits `AppEvent::Activate`, which shows and
+//! focuses the main window (reopening it if closed). Single-message new-mail
+//! notifications also attach **Mark read** and (when the account has an archive
+//! folder) **Archive** triage actions on every platform — via D-Bus actions on
+//! Linux, native toast buttons on Windows, and the `Options` dropdown menu on
+//! macOS — routed straight to the backend without opening or focusing the
+//! window. Summary (>3) and test notifications stay click-to-focus only. Action
+//! handling runs on a dedicated thread so waiting on the user never blocks the
+//! sync engine.
+//!
 //! On Linux, notifications carry the app-name "Cosmic Mail" (so users can
-//! theme/script per app-name in their notification daemon) and a
-//! `dev.pluscosmic.mail` desktop-entry hint. Each
-//! notification exposes a single `default` action; activating it emits
-//! `AppEvent::Activate`, which shows and focuses the main window. Action
-//! handling is spawned so waiting on the user does not block the sync engine.
-//! On macOS and Windows a click on the notification does the same (macOS:
-//! `NSUserNotificationCenter` reports it to the posting process, and Rune's loop
-//! pumps the main run loop it arrives on; Windows: the toast's `Activated` event).
-//! Actions and hints are otherwise freedesktop (D-Bus) features.
+//! theme/script per app-name in their notification daemon), a
+//! `dev.pluscosmic.mail` desktop-entry hint, and a `default` action for body
+//! clicks.
 //!
 //! Sound follows `Settings.notificationSound`: on macOS the system alert sound
 //! (`NSUserNotificationDefaultSoundName`), on Windows the "Mail" toast sound, and
@@ -28,6 +32,8 @@
 //! app itself registers it under `HKCU\Software\Classes\AppUserModelId` before
 //! its first toast, so the portable zip (no shortcut) is named Cosmic Mail too.
 
+use std::sync::Arc;
+
 use crate::events::{AppEvent, Events};
 #[cfg(all(unix, not(target_os = "macos")))]
 use notify_rust::Hint;
@@ -35,33 +41,94 @@ use notify_rust::{Notification, NotificationResponse};
 
 const APP_NAME: &str = "Cosmic Mail";
 const DESKTOP_ENTRY: &str = "dev.pluscosmic.mail";
+const ACTION_DEFAULT: &str = "default";
+const ACTION_MARK_READ: &str = "mark-read";
+const ACTION_ARCHIVE: &str = "archive";
 
-/// A single new-message notification's content.
+/// A single new-message notification's content and local message identity.
 pub struct NewMail {
+    pub message_id: i64,
     pub from_name: String,
     pub subject: String,
 }
 
+/// A headless triage action invoked from a notification button/menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriageAction {
+    MarkRead(i64),
+    Archive(i64),
+}
+
+/// Callback invoked when the user triggers a triage action on a notification.
+///
+/// Decoupled from `Backend` so notification handling stays unit-testable and
+/// does not hold a strong `Arc<Backend>` cycle.
+pub type ActionHandler = Arc<dyn Fn(TriageAction) + Send + Sync>;
+
+/// Target metadata for a notification that offers triage actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TriageTarget {
+    message_id: i64,
+    can_archive: bool,
+}
+
+/// One notification to emit after batching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Toast {
+    summary: String,
+    body: String,
+    /// `Some` for single-message new-mail notifications; `None` for collapsed
+    /// >3 summaries and test notifications (click-to-focus only).
+    triage: Option<TriageTarget>,
+}
+
+/// What a platform `NotificationResponse` means to the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Activate,
+    Triage(TriageAction),
+    Ignore,
+}
+
 /// Send notifications for a batch of new messages that arrived in an inbox
 /// during one sync pass. Per the contract: 1..=3 messages produce one
-/// notification each; more than 3 collapse into a single summary notification.
-/// With `sound`, the first notification of the batch plays the new-mail sound.
-pub fn notify_new_mail(events: &Events, account_email: &str, new: &[NewMail], sound: bool) {
-    for (i, (summary, body)) in batch(account_email, new).into_iter().enumerate() {
-        show(events, &summary, &body, sound && i == 0);
+/// notification each (with triage actions); more than 3 collapse into a single
+/// summary notification (click-to-focus only). With `sound`, the first
+/// notification of the batch plays the new-mail sound.
+pub fn notify_new_mail(
+    events: &Events,
+    on_action: &ActionHandler,
+    account_email: &str,
+    new: &[NewMail],
+    can_archive: bool,
+    sound: bool,
+) {
+    for (i, toast) in batch(account_email, new, can_archive)
+        .into_iter()
+        .enumerate()
+    {
+        show(events, Some(on_action), &toast, sound && i == 0);
     }
 }
 
-/// The (summary, body) of each notification for one batch of new mail.
-fn batch(account_email: &str, new: &[NewMail]) -> Vec<(String, String)> {
+/// The notifications to emit for one batch of new mail.
+fn batch(account_email: &str, new: &[NewMail], can_archive: bool) -> Vec<Toast> {
     if new.len() > 3 {
-        vec![(
-            format!("{} new messages", new.len()),
-            format!("in {account_email}"),
-        )]
+        vec![Toast {
+            summary: format!("{} new messages", new.len()),
+            body: format!("in {account_email}"),
+            triage: None,
+        }]
     } else {
         new.iter()
-            .map(|m| (format!("New mail — {}", m.from_name), m.subject.clone()))
+            .map(|m| Toast {
+                summary: format!("New mail — {}", m.from_name),
+                body: m.subject.clone(),
+                triage: Some(TriageTarget {
+                    message_id: m.message_id,
+                    can_archive,
+                }),
+            })
             .collect()
     }
 }
@@ -69,12 +136,12 @@ fn batch(account_email: &str, new: &[NewMail]) -> Vec<(String, String)> {
 /// Send a sample notification (used by the `test_notification` command), with
 /// the new-mail sound when `sound` is on.
 pub fn test(events: &Events, sound: bool) {
-    show(
-        events,
-        "Cosmic Mail",
-        "Notifications are working. Click to focus the window.",
-        sound,
-    );
+    let toast = Toast {
+        summary: "Cosmic Mail".into(),
+        body: "Notifications are working. Click to focus the window.".into(),
+        triage: None,
+    };
+    show(events, None, &toast, sound);
 }
 
 /// Post macOS notifications as the app bundle rather than Finder. Must run
@@ -92,13 +159,13 @@ fn set_macos_identity() {
     });
 }
 
-/// Build, show, and wire up the `default` action for a notification.
-fn show(events: &Events, summary: &str, body: &str, sound: bool) {
+/// Construct the platform `Notification` for a [`Toast`].
+fn build_notification(toast: &Toast, sound: bool) -> Notification {
     let mut notification = Notification::new();
     notification
         .appname(APP_NAME)
-        .summary(summary)
-        .body(body)
+        .summary(&toast.summary)
+        .body(&toast.body)
         .icon(DESKTOP_ENTRY);
 
     #[cfg(target_os = "macos")]
@@ -116,15 +183,47 @@ fn show(events: &Events, summary: &str, body: &str, sound: bool) {
         Hint::SuppressSound(true)
     });
 
-    // Actions and the desktop-entry hint are the freedesktop (D-Bus) spec; macOS
-    // and Windows report a click on the notification itself.
     #[cfg(target_os = "windows")]
     notification.app_id(DESKTOP_ENTRY);
+
+    // On Linux/XDG, the `default` action is what turns a body click into an
+    // activation signal. macOS and Windows already report body clicks as
+    // `NotificationResponse::Default` without a `default` action (adding one
+    // there would render a spurious "Open" button).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    notification
+        .hint(Hint::DesktopEntry(DESKTOP_ENTRY.to_string()))
+        .action(ACTION_DEFAULT, "Open");
+
+    // Attach cross-OS triage actions for single-message notifications.
+    // `Mark read` comes first so that if macOS's `Options` button is triggered
+    // directly without opening its dropdown, `notify-rust`'s first-action
+    // fallback never unexpectedly archives a message out of Inbox.
+    if let Some(triage) = toast.triage {
+        notification.action(ACTION_MARK_READ, "Mark read");
+        if triage.can_archive {
+            notification.action(ACTION_ARCHIVE, "Archive");
+        }
+    }
+
+    notification
+}
+
+/// Build, show, and wire up the click and triage action listener for a notification.
+fn show(events: &Events, on_action: Option<&ActionHandler>, toast: &Toast, sound: bool) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let mut notification = build_notification(toast, sound);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let notification = build_notification(toast, sound);
+
+    let triage = toast.triage;
+
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let events = events.clone();
+        let on_action = on_action.cloned();
         // On macOS `show` only builds a handle; posting happens on the handle's
-        // thread, either waiting for the click (`listen`) or, past the cap,
+        // thread, either waiting for the response (`listen`) or, past the cap,
         // fire-and-forget on drop (which still waits up to a couple of seconds for
         // delivery). On Windows `show` posts the toast. Either way the identity is
         // set up here, off the sync engine's thread.
@@ -133,28 +232,35 @@ fn show(events: &Events, summary: &str, body: &str, sound: bool) {
             set_macos_identity();
             #[cfg(target_os = "windows")]
             register_windows_app_id();
+            let slot = ClickListener::claim();
+            if slot.is_none() {
+                // Past the listener cap: drop action buttons so we don't render
+                // buttons whose callbacks nobody is listening for.
+                notification.actions.clear();
+            }
             match notification.show() {
-                Ok(handle) => match ClickListener::claim() {
-                    Some(_slot) => listen(&events, |respond| handle.wait_for_response(respond)),
+                Ok(handle) => match slot {
+                    Some(_slot) => listen(&events, on_action.as_ref(), triage, |respond| {
+                        handle.wait_for_response(respond)
+                    }),
                     None => drop(handle),
                 },
                 Err(err) => tracing::warn!(error = %err, "failed to show notification"),
             }
         });
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    notification
-        .hint(Hint::DesktopEntry(DESKTOP_ENTRY.to_string()))
-        .action("default", "Open");
 
     #[cfg(all(unix, not(target_os = "macos")))]
     match notification.show() {
         Ok(handle) => {
             let events = events.clone();
+            let on_action = on_action.cloned();
             // wait_for_response blocks until the user acts or the notification
             // closes; run it off the sync/async runtime on a dedicated thread.
             std::thread::spawn(move || {
-                listen(&events, |respond| handle.wait_for_response(respond))
+                listen(&events, on_action.as_ref(), triage, |respond| {
+                    handle.wait_for_response(respond)
+                })
             });
         }
         Err(err) => {
@@ -163,34 +269,57 @@ fn show(events: &Events, summary: &str, body: &str, sound: bool) {
     }
 }
 
-/// Block until the user clicks the notification (emit `AppEvent::Activate`) or
-/// it goes away. Runs on its own thread. `wait` is the handle's
+/// Block until the user clicks the notification, invokes a triage action, or
+/// the notification closes. Runs on its own thread. `wait` is the handle's
 /// `wait_for_response`, passed as a closure because `notify-rust` does not
 /// export its Windows `NotificationHandle` type.
 fn listen(
     events: &Events,
+    on_action: Option<&ActionHandler>,
+    triage: Option<TriageTarget>,
     wait: impl FnOnce(&dyn Fn(&NotificationResponse)) -> notify_rust::error::Result<()>,
 ) {
-    let result = wait(&|response: &NotificationResponse| {
-        if is_click(response) {
-            tracing::debug!(?response, "notification action received");
-            events.emit(AppEvent::Activate);
-        } else {
-            tracing::debug!(?response, "notification closed");
-        }
-    });
+    let result = wait(
+        &|response: &NotificationResponse| match interpret(response, triage) {
+            Outcome::Activate => {
+                tracing::debug!(?response, "notification click received");
+                events.emit(AppEvent::Activate);
+            }
+            Outcome::Triage(action) => {
+                tracing::debug!(?response, ?action, "notification triage action received");
+                if let Some(handler) = on_action {
+                    handler(action);
+                }
+            }
+            Outcome::Ignore => {
+                tracing::debug!(?response, "notification closed or ignored");
+            }
+        },
+    );
     if let Err(err) = result {
         tracing::warn!(error = %err, "notification action listener failed");
     }
 }
 
-/// Whether a response means "open the app": the notification's body or its
-/// action, not a dismissal or a reply.
-fn is_click(response: &NotificationResponse) -> bool {
-    matches!(
-        response,
-        NotificationResponse::Default | NotificationResponse::Action(_)
-    )
+/// Map a platform response to an app outcome.
+fn interpret(response: &NotificationResponse, triage: Option<TriageTarget>) -> Outcome {
+    match response {
+        NotificationResponse::Default => Outcome::Activate,
+        NotificationResponse::Action(key) if key == ACTION_DEFAULT => Outcome::Activate,
+        NotificationResponse::Action(key) if key == ACTION_MARK_READ => match triage {
+            Some(target) => Outcome::Triage(TriageAction::MarkRead(target.message_id)),
+            None => Outcome::Ignore,
+        },
+        NotificationResponse::Action(key) if key == ACTION_ARCHIVE => match triage {
+            Some(target) if target.can_archive => {
+                Outcome::Triage(TriageAction::Archive(target.message_id))
+            }
+            _ => Outcome::Ignore,
+        },
+        NotificationResponse::Action(_)
+        | NotificationResponse::Reply(_)
+        | NotificationResponse::Closed(_) => Outcome::Ignore,
+    }
 }
 
 /// Register the AppUserModelID toasts are posted under, with Cosmic Mail's name
@@ -276,11 +405,14 @@ impl Drop for ClickListener {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     fn mail(n: usize) -> Vec<NewMail> {
         (0..n)
             .map(|i| NewMail {
+                message_id: (i as i64) + 100,
                 from_name: format!("Sender {i}"),
                 subject: format!("Subject {i}"),
             })
@@ -289,29 +421,192 @@ mod tests {
 
     #[test]
     fn up_to_three_messages_notify_one_each() {
-        let out = batch("me@example.com", &mail(3));
+        let out = batch("me@example.com", &mail(3), true);
         assert_eq!(out.len(), 3);
-        assert_eq!(out[0], ("New mail — Sender 0".into(), "Subject 0".into()));
-    }
-
-    #[test]
-    fn more_than_three_collapse_into_one() {
-        let out = batch("me@example.com", &mail(4));
         assert_eq!(
-            out,
-            vec![("4 new messages".into(), "in me@example.com".into())]
+            out[0],
+            Toast {
+                summary: "New mail — Sender 0".into(),
+                body: "Subject 0".into(),
+                triage: Some(TriageTarget {
+                    message_id: 100,
+                    can_archive: true,
+                }),
+            }
+        );
+        assert_eq!(
+            out[2].triage,
+            Some(TriageTarget {
+                message_id: 102,
+                can_archive: true,
+            })
         );
     }
 
     #[test]
-    fn only_a_click_opens_the_app() {
+    fn more_than_three_collapse_into_one_without_triage_actions() {
+        let out = batch("me@example.com", &mail(4), true);
+        assert_eq!(
+            out,
+            vec![Toast {
+                summary: "4 new messages".into(),
+                body: "in me@example.com".into(),
+                triage: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn build_notification_attaches_expected_actions_in_order() {
+        let single_archivable = Toast {
+            summary: "New mail — Alice".into(),
+            body: "Hi".into(),
+            triage: Some(TriageTarget {
+                message_id: 7,
+                can_archive: true,
+            }),
+        };
+        let n = build_notification(&single_archivable, false);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(
+            n.actions,
+            vec![
+                "default",
+                "Open",
+                "mark-read",
+                "Mark read",
+                "archive",
+                "Archive",
+            ]
+        );
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert_eq!(
+            n.actions,
+            vec!["mark-read", "Mark read", "archive", "Archive"]
+        );
+
+        let single_no_archive = Toast {
+            summary: "New mail — Alice".into(),
+            body: "Hi".into(),
+            triage: Some(TriageTarget {
+                message_id: 7,
+                can_archive: false,
+            }),
+        };
+        let n = build_notification(&single_no_archive, false);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(n.actions, vec!["default", "Open", "mark-read", "Mark read"]);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert_eq!(n.actions, vec!["mark-read", "Mark read"]);
+
+        let summary = Toast {
+            summary: "4 new messages".into(),
+            body: "in me@example.com".into(),
+            triage: None,
+        };
+        let n = build_notification(&summary, false);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(n.actions, vec!["default", "Open"]);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert!(n.actions.is_empty());
+    }
+
+    #[test]
+    fn interpret_distinguishes_clicks_triage_and_ignores() {
         use notify_rust::CloseReason;
-        assert!(is_click(&NotificationResponse::Default));
-        assert!(is_click(&NotificationResponse::Action("default".into())));
-        assert!(!is_click(&NotificationResponse::Closed(
-            CloseReason::Dismissed
-        )));
-        assert!(!is_click(&NotificationResponse::Reply("hi".into())));
+
+        let target = Some(TriageTarget {
+            message_id: 42,
+            can_archive: true,
+        });
+        let no_archive = Some(TriageTarget {
+            message_id: 42,
+            can_archive: false,
+        });
+
+        assert_eq!(
+            interpret(&NotificationResponse::Default, target),
+            Outcome::Activate
+        );
+        assert_eq!(
+            interpret(&NotificationResponse::Action("default".into()), target),
+            Outcome::Activate
+        );
+        assert_eq!(
+            interpret(&NotificationResponse::Action("mark-read".into()), target),
+            Outcome::Triage(TriageAction::MarkRead(42))
+        );
+        assert_eq!(
+            interpret(&NotificationResponse::Action("archive".into()), target),
+            Outcome::Triage(TriageAction::Archive(42))
+        );
+        assert_eq!(
+            interpret(&NotificationResponse::Action("archive".into()), no_archive),
+            Outcome::Ignore
+        );
+        assert_eq!(
+            interpret(&NotificationResponse::Action("mark-read".into()), None),
+            Outcome::Ignore
+        );
+        assert_eq!(
+            interpret(&NotificationResponse::Action("archive".into()), None),
+            Outcome::Ignore
+        );
+        assert_eq!(
+            interpret(&NotificationResponse::Action("unknown".into()), target),
+            Outcome::Ignore
+        );
+        assert_eq!(
+            interpret(
+                &NotificationResponse::Closed(CloseReason::Dismissed),
+                target
+            ),
+            Outcome::Ignore
+        );
+        assert_eq!(
+            interpret(&NotificationResponse::Reply("hi".into()), target),
+            Outcome::Ignore
+        );
+    }
+
+    #[test]
+    fn listen_routes_triage_without_activating_window() {
+        let emitted = Arc::new(Mutex::new(Vec::new()));
+        let emitted_clone = emitted.clone();
+        let events = Events::new(move |ev| emitted_clone.lock().unwrap().push(ev));
+
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let actions_clone = actions.clone();
+        let handler: ActionHandler = Arc::new(move |act| actions_clone.lock().unwrap().push(act));
+
+        let target = Some(TriageTarget {
+            message_id: 42,
+            can_archive: true,
+        });
+
+        listen(&events, Some(&handler), target, |respond| {
+            respond(&NotificationResponse::Action("archive".into()));
+            Ok(())
+        });
+        assert!(emitted.lock().unwrap().is_empty());
+        assert_eq!(*actions.lock().unwrap(), vec![TriageAction::Archive(42)]);
+
+        listen(&events, Some(&handler), target, |respond| {
+            respond(&NotificationResponse::Action("mark-read".into()));
+            Ok(())
+        });
+        assert!(emitted.lock().unwrap().is_empty());
+        assert_eq!(
+            *actions.lock().unwrap(),
+            vec![TriageAction::Archive(42), TriageAction::MarkRead(42)]
+        );
+
+        listen(&events, Some(&handler), target, |respond| {
+            respond(&NotificationResponse::Default);
+            Ok(())
+        });
+        assert_eq!(*emitted.lock().unwrap(), vec![AppEvent::Activate]);
+        assert_eq!(actions.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -327,6 +622,6 @@ mod tests {
 
     #[test]
     fn nothing_new_notifies_nothing() {
-        assert!(batch("me@example.com", &[]).is_empty());
+        assert!(batch("me@example.com", &[], true).is_empty());
     }
 }
