@@ -183,7 +183,8 @@ impl std::fmt::Debug for ImapAccountInput {
     }
 }
 
-/// A plain-text message submitted through an account's SMTP server.
+/// A plain-text message (with optional file attachments) submitted through an
+/// account's SMTP server.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageInput {
@@ -194,4 +195,6 @@ pub struct SendMessageInput {
     pub subject: String,
     pub body_text: String,
     pub reply_to_message_id: Option<i64>,
+    #[serde(default)]
+    pub attachments: Vec<String>,
 }

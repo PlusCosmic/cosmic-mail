@@ -140,86 +140,261 @@ fn send_on_ctrl_enter(e: El) -> El {
     })
 }
 
+fn compose_hdr_row(caption: &str, content: El, trailing: Option<El>, p: &Palette) -> El {
+    let mut r = row()
+        .w_full()
+        .min_h(36.0)
+        .pl(18.0)
+        .pr(14.0)
+        .py(4.0)
+        .gap(10.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .child(
+            row()
+                .w(52.0)
+                .child(label(caption.to_string(), font(12.0, 500.0), p.muted)),
+        )
+        .child(content);
+    if let Some(t) = trailing {
+        r = r.child(t);
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_inline_input(
+    key: &'static str,
+    caption: &str,
+    edit: &TextEdit,
+    placeholder: &str,
+    text_font: rune::tok::TextStyle,
+    p: &Palette,
+    enabled: bool,
+    access: impl for<'a> Fn(&'a mut Ui) -> &'a mut TextEdit + 'static,
+) -> El {
+    let mut input = send_on_ctrl_enter(
+        text_input(edit, text_font)
+            .key(key)
+            .label(caption.to_string())
+            .color(p.fg)
+            .placeholder(placeholder.to_string(), p.muted_2)
+            .single_line()
+            .grow(1.0)
+            .min_w(0.0)
+            .on_edit(access),
+    );
+    if !enabled {
+        input = input.read_only(true);
+    }
+    input
+}
+
+fn mini_toggle(
+    key: &'static str,
+    caption: &'static str,
+    active: bool,
+    enabled: bool,
+    p: &Palette,
+    on: impl Fn(&mut Ui) + 'static,
+) -> El {
+    let mut chip = row()
+        .key(key)
+        .role("button")
+        .label(caption)
+        .px(7.0)
+        .h(22.0)
+        .center()
+        .radius(RADIUS)
+        .fill(if active {
+            p.accent_soft
+        } else {
+            p.accent_soft.alpha(0.0)
+        })
+        .child(label(
+            caption,
+            font(11.5, 500.0),
+            if active { p.accent } else { p.muted },
+        ));
+    if enabled {
+        chip = chip
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover(p.fg.alpha(0.06))
+            .on_press(on);
+    }
+    chip
+}
+
 fn compose(s: &Ui, f: &ComposeForm, p: &Palette) -> El {
     let enabled = !f.busy;
-    let title = if f.seed.reply_to_message_id.is_none() {
-        "New message"
-    } else {
-        "Reply"
-    };
-    let over = if f.seed.reply_to_message_id.is_some() {
+    let is_reply = f.seed.reply_to_message_id.is_some();
+    let title = if is_reply { "Reply" } else { "New message" };
+    let subtitle = if is_reply {
         f.seed
             .to_addrs
             .first()
             .map(|to| format!("Replying to {to}"))
+            .unwrap_or_else(|| "Plain text · SMTP".to_string())
     } else {
-        Some(format!("From {}", account_tag(s, &f.account_id)))
+        "Plain text · SMTP".to_string()
     };
 
-    // From: one chip per account (fixed for replies).
-    let mut from = row().key("compose-from").gap(6.0).flex_wrap();
-    for acc in &s.accounts {
-        let on = acc.id == f.account_id;
-        let id = acc.id.clone();
-        let name = if acc.display_name.is_empty() {
-            acc.email.clone()
-        } else {
-            format!("{} <{}>", acc.display_name, acc.email)
-        };
-        let mut chip = row()
-            .key(format!("from-{}", acc.id))
-            .role("radio")
-            .label(name.clone())
-            .checked(on)
-            .px(9.0)
-            .h(24.0)
-            .center()
-            .radius(RADIUS)
-            .border(1.0, if on { p.accent_dim } else { p.border })
-            .fill(if on {
-                p.accent_soft
-            } else {
-                p.accent_soft.alpha(0.0)
-            })
-            .child(label(
-                name,
-                font(12.0, 400.0),
-                if on { p.fg } else { p.muted },
-            ));
-        if enabled && f.seed.reply_to_message_id.is_none() {
-            chip = chip
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .hover(p.fg.alpha(0.06))
-                .on_press(move |s: &mut Ui| {
-                    if let Some(Modal::Compose(f)) = &mut s.modal {
-                        f.account_id = id.clone();
-                    }
-                });
-        }
-        from = from.child(chip);
-    }
+    // Compact single-row title bar.
+    let close = if enabled {
+        icon_button(
+            "dialog-close",
+            "Close",
+            &icons::CLOSE,
+            p.muted,
+            p,
+            |s, _| s.close_modal(),
+        )
+    } else {
+        row().size(28.0, 28.0)
+    };
+    let head = row()
+        .key("dialog-head")
+        .w_full()
+        .pl(18.0)
+        .pr(10.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .fill(p.panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(label(title, font(13.5, 600.0), p.fg))
+                .child(label(subtitle, SMALL, p.muted)),
+        )
+        .child(close);
 
-    let body_input = send_on_ctrl_enter(
-        text_input(&f.body, BODY.lh(13.0 * 1.45))
+    // From row: selectable chips when multiple accounts & new message, else compact inline address.
+    let from_content = if s.accounts.len() > 1 && !is_reply {
+        let mut chips = row()
+            .key("compose-from")
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(5.0)
+            .flex_wrap()
+            .py(2.0);
+        for acc in &s.accounts {
+            let on = acc.id == f.account_id;
+            let id = acc.id.clone();
+            let name = if acc.display_name.is_empty() {
+                acc.email.clone()
+            } else {
+                format!("{} <{}>", acc.display_name, acc.email)
+            };
+            let mut chip = row()
+                .key(format!("from-{}", acc.id))
+                .role("radio")
+                .label(name.clone())
+                .checked(on)
+                .px(8.0)
+                .h(22.0)
+                .center()
+                .radius(RADIUS)
+                .border(
+                    1.0,
+                    if on {
+                        p.accent_dim
+                    } else {
+                        p.border.alpha(0.0)
+                    },
+                )
+                .fill(if on {
+                    p.accent_soft
+                } else {
+                    p.accent_soft.alpha(0.0)
+                })
+                .child(label(
+                    name,
+                    font(12.0, if on { 500.0 } else { 400.0 }),
+                    if on { p.fg } else { p.muted },
+                ));
+            if enabled {
+                chip = chip
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover(p.fg.alpha(0.06))
+                    .on_press(move |s: &mut Ui| {
+                        if let Some(Modal::Compose(f)) = &mut s.modal {
+                            f.account_id = id.clone();
+                        }
+                    });
+            }
+            chips = chips.child(chip);
+        }
+        chips
+    } else {
+        let sender_display = s
+            .accounts
+            .iter()
+            .find(|a| a.id == f.account_id)
+            .map(|acc| {
+                if acc.display_name.is_empty() {
+                    acc.email.clone()
+                } else {
+                    format!("{} <{}>", acc.display_name, acc.email)
+                }
+            })
+            .unwrap_or_else(|| account_tag(s, &f.account_id));
+        row().key("compose-from").grow(1.0).min_w(0.0).child(label(
+            sender_display,
+            font(12.5, 400.0),
+            p.fg,
+        ))
+    };
+
+    let cc_visible = f.show_cc || !f.cc.text.is_empty();
+    let bcc_visible = f.show_bcc || !f.bcc.text.is_empty();
+    let cc_bcc_toggles = row()
+        .gap(3.0)
+        .child(mini_toggle(
+            "compose-toggle-cc",
+            "Cc",
+            cc_visible,
+            enabled,
+            p,
+            |s| s.toggle_compose_cc(),
+        ))
+        .child(mini_toggle(
+            "compose-toggle-bcc",
+            "Bcc",
+            bcc_visible,
+            enabled,
+            p,
+            |s| s.toggle_compose_bcc(),
+        ));
+
+    // Generous borderless writing surface taking the majority of the dialog.
+    let mut body_input = send_on_ctrl_enter(
+        text_input(&f.body, BODY.lh(13.5 * 1.55))
             .key("compose-body")
             .label("Message body")
             .color(p.fg)
+            .placeholder("Write your message…", p.muted_2)
             .grow(1.0)
             .min_w(0.0)
             .wrap()
             .on_edit(compose_field!(body)),
     );
-    let body_input = if enabled {
-        body_input
-    } else {
-        body_input.read_only(true)
-    };
+    if !enabled {
+        body_input = body_input.read_only(true);
+    }
     let body_box = col()
         .key("compose-body-box")
         .w_full()
-        .h(260.0)
-        .p_box(p, f.body.focused)
+        .grow(1.0)
+        .min_h(0.0)
+        .px(18.0)
+        .py(14.0)
         .child(body_input.w_full())
         .scroll(ScrollSpec {
             stick_bottom: false,
@@ -229,94 +404,190 @@ fn compose(s: &Ui, f: &ComposeForm, p: &Palette) -> El {
         .key("compose")
         .role("dialog")
         .label("Compose message")
-        .w(680.0)
-        .max_w(900.0)
-        .child(dialog_head(title, over, p, enabled));
-    let mut fields = col()
-        .w_full()
-        .px(22.0)
-        .py(16.0)
-        .gap(12.0)
-        .child(
-            col()
-                .gap(5.0)
-                .child(label("From", font(12.0, 600.0), p.muted))
-                .child(from),
-        )
-        .child(field(
-            "compose-to",
+        .w(740.0)
+        .max_w(920.0)
+        .h_full()
+        .max_h(760.0)
+        .shrink()
+        .min_h(0.0)
+        .child(head)
+        .child(compose_hdr_row("From", from_content, None, p))
+        .child(compose_hdr_row(
             "To",
-            &f.to,
-            "",
+            compose_inline_input(
+                "compose-to",
+                "To",
+                &f.to,
+                "Recipients…",
+                BODY,
+                p,
+                enabled,
+                compose_field!(to),
+            ),
+            Some(cc_bcc_toggles),
             p,
-            enabled,
-            compose_field!(to),
-            send_on_ctrl_enter,
+        ));
+
+    if cc_visible {
+        c = c.child(compose_hdr_row(
+            "Cc",
+            compose_inline_input(
+                "compose-cc",
+                "Cc",
+                &f.cc,
+                "Add Cc recipients…",
+                BODY,
+                p,
+                enabled,
+                compose_field!(cc),
+            ),
+            None,
+            p,
+        ));
+    }
+    if bcc_visible {
+        c = c.child(compose_hdr_row(
+            "Bcc",
+            compose_inline_input(
+                "compose-bcc",
+                "Bcc",
+                &f.bcc,
+                "Add Bcc recipients…",
+                BODY,
+                p,
+                enabled,
+                compose_field!(bcc),
+            ),
+            None,
+            p,
+        ));
+    }
+
+    c = c
+        .child(compose_hdr_row(
+            "Subject",
+            compose_inline_input(
+                "compose-subject",
+                "Subject",
+                &f.subject,
+                "Subject",
+                font(14.0, 600.0),
+                p,
+                enabled,
+                compose_field!(subject),
+            ),
+            None,
+            p,
         ))
-        .child(
+        .child(body_box);
+
+    // Compact attachments dock above the action bar when 1+ files are attached.
+    let over_limit = f.attachments_over_limit();
+    if !f.attachments.is_empty() {
+        let total = f.total_attachment_bytes();
+        let limit_mb = crate::send::MAX_ATTACHMENTS_BYTES / (1024 * 1024);
+        let total_text = format!(
+            "{} / {limit_mb} MB",
+            crate::ui::format::format_bytes(total as f64)
+        );
+        let mut chips = row().grow(1.0).min_w(0.0).gap(6.0).flex_wrap().center_y();
+        for (idx, att) in f.attachments.iter().enumerate() {
+            let remove_path = att.path.clone();
+            let size = crate::ui::format::format_bytes(att.size_bytes as f64);
+            let mut rm = row()
+                .key(format!("compose-att-remove-{idx}"))
+                .role("button")
+                .label(format!("Remove {}", att.name))
+                .size(18.0, 18.0)
+                .center()
+                .radius(RADIUS)
+                .child(glyph(&icons::CLOSE, 11.0, p.muted));
+            if enabled {
+                rm = rm
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover(p.fg.alpha(0.08))
+                    .on_press(move |s: &mut Ui| s.remove_compose_attachment(&remove_path));
+            }
+            let chip = row()
+                .key(format!("compose-att-{idx}"))
+                .h(26.0)
+                .pl(8.0)
+                .pr(4.0)
+                .gap(6.0)
+                .center_y()
+                .radius(RADIUS)
+                .fill(p.bg)
+                .border(1.0, p.border)
+                .child(glyph(&icons::CLIP, 12.0, p.muted))
+                .child(label(att.name.clone(), font(12.0, 500.0), p.fg))
+                .child(label(size, font(11.0, 400.0), p.muted))
+                .child(rm);
+            chips = chips.child(chip);
+        }
+        let dock_row = row()
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(chips)
+            .child(label(
+                total_text,
+                font(11.0, if over_limit { 600.0 } else { 400.0 }),
+                if over_limit { p.error } else { p.muted },
+            ));
+        c = c.child(
+            col()
+                .key("compose-attachments")
+                .w_full()
+                .px(18.0)
+                .py(9.0)
+                .gap(6.0)
+                .fill(p.panel)
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+                .child(dock_row),
+        );
+    }
+
+    let displayed_error = f.error.clone().or_else(|| {
+        over_limit.then(|| {
+            let total = crate::ui::format::format_bytes(f.total_attachment_bytes() as f64);
+            let limit_mb = crate::send::MAX_ATTACHMENTS_BYTES / (1024 * 1024);
+            format!(
+                "Attachments exceed the {limit_mb} MB limit ({total} total). Remove a file to send."
+            )
+        })
+    });
+    if let Some(err) = displayed_error {
+        c = c.child(
             row()
                 .w_full()
-                .gap(10.0)
-                .child(
-                    field(
-                        "compose-cc",
-                        "Cc",
-                        &f.cc,
-                        "",
-                        p,
-                        enabled,
-                        compose_field!(cc),
-                        send_on_ctrl_enter,
-                    )
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(
-                    field(
-                        "compose-bcc",
-                        "Bcc",
-                        &f.bcc,
-                        "",
-                        p,
-                        enabled,
-                        compose_field!(bcc),
-                        send_on_ctrl_enter,
-                    )
-                    .grow(1.0)
-                    .min_w(0.0),
-                ),
-        )
-        .child(field(
-            "compose-subject",
-            "Subject",
-            &f.subject,
-            "",
-            p,
-            enabled,
-            compose_field!(subject),
-            send_on_ctrl_enter,
-        ))
-        .child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(label("Message", font(12.0, 600.0), p.muted))
-                .child(body_box),
+                .px(18.0)
+                .py(7.0)
+                .fill(p.panel)
+                .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+                .child(error_line(&err, p)),
         );
-    if let Some(err) = &f.error {
-        fields = fields.child(error_line(err, p));
     }
-    c = c.child(fields);
+
     c.child(
         row()
             .key("compose-actions")
             .w_full()
-            .px(22.0)
-            .pt(4.0)
-            .pb(18.0)
+            .px(16.0)
+            .py(10.0)
             .gap(8.0)
             .center_y()
-            .child(label("Plain text · sent over SMTP", SMALL, p.muted))
+            .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+            .child(btn(
+                "compose-attach",
+                "Attach",
+                Some(&icons::CLIP),
+                None,
+                Kind::Secondary,
+                enabled,
+                p,
+                |s, tx| s.open_attach_dialog(tx),
+            ))
             .child(el().grow(1.0))
             .child(btn(
                 "compose-cancel",
@@ -339,20 +610,6 @@ fn compose(s: &Ui, f: &ComposeForm, p: &Palette) -> El {
                 |s, _| s.send_message(),
             )),
     )
-}
-
-/// A bordered multi-line box (padding plus a focus-coloured border).
-trait BoxExt {
-    fn p_box(self, p: &Palette, focused: bool) -> El;
-}
-
-impl BoxExt for El {
-    fn p_box(self, p: &Palette, focused: bool) -> El {
-        self.padding(12.0)
-            .radius(RADIUS)
-            .fill(p.panel)
-            .border(1.0, if focused { p.accent_dim } else { p.border })
-    }
 }
 
 fn error_line(err: &str, p: &Palette) -> El {
