@@ -149,8 +149,9 @@ interface SendMessageInput {
   accountId: string;                    // sending identity; SMTP details stay backend-only
   toAddrs: string[]; ccAddrs: string[]; bccAddrs: string[];
   subject: string;
-  bodyText: string;                     // initial compose implementation is plain text
+  bodyText: string;                     // plain-text message body
   replyToMessageId: number | null;      // local message rowid, never an arbitrary RFC header
+  attachments?: string[];               // local file paths; defaults to [] when omitted
 }
 
 interface Settings {                    // settings.rs::Settings — global preferences
@@ -606,11 +607,19 @@ files separately, so a release can lack this platform's file.
 
 ## Compose and SMTP sending (send.rs)
 
-- The first compose implementation sends plain-text messages. `send_message` requires at least one
-  valid To/Cc/Bcc mailbox and builds all address and message headers with lettre; the UI never
-  supplies raw headers or SMTP credentials. Every outgoing message gets a generated RFC 5322
-  `Message-ID` (`<uuid@sender-domain>`) so the SMTP-delivered copy and any IMAP `Sent` copy share
-  the same identity without leaking the local machine hostname.
+- Compose sends plain-text messages, with optional file attachments (`SendMessageInput.attachments`,
+  a list of local file paths chosen through Rune's native cross-OS file dialog: `rfd` on macOS and
+  Windows, the XDG desktop portal on Linux). `send_message` requires at least one valid To/Cc/Bcc
+  mailbox and builds all address and message headers with lettre; the UI never supplies raw headers
+  or SMTP credentials. Every outgoing message gets a generated RFC 5322 `Message-ID`
+  (`<uuid@sender-domain>`) so the SMTP-delivered copy and any IMAP `Sent` copy share the same
+  identity without leaking the local machine hostname.
+- When `attachments` is empty, the message is built as a single `text/plain` body; when non-empty,
+  it is built as `multipart/mixed` with the `text/plain` body followed by one `Content-Disposition:
+  attachment` part per file (sanitized basename, MIME type inferred from extension with
+  `application/octet-stream` fallback). Total raw attachment size is capped at 25 MiB (checked
+  against file metadata before reading bytes into memory, and also surfaced live in the compose
+  attachments dock).
 - The selected account supplies the From mailbox and SMTP configuration. Password accounts reuse
   their keyring-held IMAP password with SMTP `PLAIN`/`LOGIN`; Gmail obtains an access token through
   `auth/oauth.rs` and uses lettre's `XOAUTH2` mechanism with the raw token (lettre constructs and

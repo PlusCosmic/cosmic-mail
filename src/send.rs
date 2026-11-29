@@ -1,15 +1,20 @@
-//! Plain-text message construction and authenticated SMTP submission.
+//! Plain-text message construction (with optional MIME attachments) and
+//! authenticated SMTP submission.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use lettre::message::{header::ContentType, Mailbox};
+use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
 use crate::accounts::{self, Account, AccountKind};
 use crate::sync::imap::normalize_message_id;
 use crate::wire::SendMessageInput;
+
+/// Maximum total raw size across all attachments on one outgoing message (25 MiB).
+pub const MAX_ATTACHMENTS_BYTES: u64 = 25 * 1024 * 1024;
 
 /// Maximum number of Message-IDs retained in an outgoing `References` header.
 /// Overlong threads keep the thread root plus the most recent entries.
@@ -76,6 +81,15 @@ fn build_message(
     input: &SendMessageInput,
     reply: &ReplyHeaders,
 ) -> Result<Message> {
+    build_message_with_limit(account, input, reply, MAX_ATTACHMENTS_BYTES)
+}
+
+fn build_message_with_limit(
+    account: &Account,
+    input: &SendMessageInput,
+    reply: &ReplyHeaders,
+    max_attachments_bytes: u64,
+) -> Result<Message> {
     let from_address = account
         .email
         .parse()
@@ -110,10 +124,132 @@ fn build_message(
         builder = builder.references(references);
     }
 
+    if input.attachments.is_empty() {
+        return builder
+            .header(ContentType::TEXT_PLAIN)
+            .body(input.body_text.clone())
+            .context("building outgoing message");
+    }
+
+    let attachments = load_attachments(&input.attachments, max_attachments_bytes)?;
+    let mut mixed = MultiPart::mixed().singlepart(SinglePart::plain(input.body_text.clone()));
+    for (filename, content_type, bytes) in attachments {
+        mixed = mixed.singlepart(Attachment::new(filename).body(bytes, content_type));
+    }
     builder
-        .header(ContentType::TEXT_PLAIN)
-        .body(input.body_text.clone())
-        .context("building outgoing message")
+        .multipart(mixed)
+        .context("building outgoing multipart message")
+}
+
+/// Validate and read outgoing attachment files under a total raw-bytes cap.
+fn load_attachments(
+    paths: &[String],
+    max_total_bytes: u64,
+) -> Result<Vec<(String, ContentType, Vec<u8>)>> {
+    // First pass: check metadata before reading any bytes into memory.
+    let mut planned_total: u64 = 0;
+    for raw_path in paths {
+        let path = Path::new(raw_path);
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("could not read attachment {}", display_filename(path)))?;
+        if !meta.is_file() {
+            bail!(
+                "attachment is not a regular file: {}",
+                display_filename(path)
+            );
+        }
+        planned_total = planned_total.saturating_add(meta.len());
+        if planned_total > max_total_bytes {
+            bail!(
+                "Attachments exceed the {} MB limit",
+                max_total_bytes / (1024 * 1024)
+            );
+        }
+    }
+
+    // Second pass: read bytes and re-check total in case a file grew.
+    let mut actual_total: u64 = 0;
+    let mut out = Vec::with_capacity(paths.len());
+    for raw_path in paths {
+        let path = Path::new(raw_path);
+        let name = sanitized_attachment_name(path);
+        let content_type = content_type_for_path(path)?;
+        let bytes =
+            std::fs::read(path).with_context(|| format!("could not read attachment {name}"))?;
+        actual_total = actual_total.saturating_add(bytes.len() as u64);
+        if actual_total > max_total_bytes {
+            bail!(
+                "Attachments exceed the {} MB limit",
+                max_total_bytes / (1024 * 1024)
+            );
+        }
+        out.push((name, content_type, bytes));
+    }
+    Ok(out)
+}
+
+fn display_filename(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn sanitized_attachment_name(path: &Path) -> String {
+    let raw = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | '"'))
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        "attachment".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn content_type_for_path(path: &Path) -> Result<ContentType> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    let mime = match ext.as_deref() {
+        Some("pdf") => "application/pdf",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("txt" | "log") => "text/plain; charset=utf-8",
+        Some("md") => "text/markdown; charset=utf-8",
+        Some("csv") => "text/csv; charset=utf-8",
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("zip") => "application/zip",
+        Some("gz") => "application/gzip",
+        Some("tar") => "application/x-tar",
+        Some("7z") => "application/x-7z-compressed",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("ics") => "text/calendar; charset=utf-8",
+        Some("eml") => "message/rfc822",
+        _ => "application/octet-stream",
+    };
+    ContentType::parse(mime)
+        .or_else(|_| ContentType::parse("application/octet-stream"))
+        .context("parsing attachment Content-Type")
 }
 
 /// Generate a globally unique RFC 5322 Message-ID using the sender's domain
@@ -213,6 +349,7 @@ mod tests {
             subject: "Hello".into(),
             body_text: "Plain body".into(),
             reply_to_message_id: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -309,5 +446,75 @@ mod tests {
         assert!(!formatted.contains("attacker@example.com"));
         assert!(!formatted.contains("X-Inject"));
         assert!(formatted.contains("References: <root@example.com>"));
+    }
+
+    #[test]
+    fn builds_multipart_message_with_attachments_and_round_trips_via_mail_parser() {
+        use mail_parser::{MessageParser, MimeHeaders};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pdf_path = dir.path().join("invoice-114.pdf");
+        let png_path = dir.path().join("shot.png");
+        let pdf_bytes = b"%PDF-1.4\nhello invoice\n";
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-data";
+        std::fs::write(&pdf_path, pdf_bytes).expect("write pdf");
+        std::fs::write(&png_path, png_bytes).expect("write png");
+
+        let mut msg_in = input();
+        msg_in.attachments = vec![
+            pdf_path.display().to_string(),
+            png_path.display().to_string(),
+        ];
+
+        let message =
+            build_message(&account(), &msg_in, &ReplyHeaders::default()).expect("build multipart");
+        let raw = message.formatted();
+        let parsed = MessageParser::default().parse(&raw).expect("parse mime");
+
+        assert_eq!(parsed.body_text(0).as_deref(), Some("Plain body"));
+        let atts: Vec<_> = parsed.attachments().collect();
+        assert_eq!(atts.len(), 2);
+        assert_eq!(atts[0].attachment_name(), Some("invoice-114.pdf"));
+        assert_eq!(atts[0].contents(), pdf_bytes);
+        assert_eq!(
+            atts[0]
+                .content_type()
+                .map(|c| (c.c_type.as_ref(), c.c_subtype.as_deref())),
+            Some(("application", Some("pdf")))
+        );
+        assert_eq!(atts[1].attachment_name(), Some("shot.png"));
+        assert_eq!(atts[1].contents(), png_bytes);
+        assert_eq!(
+            atts[1]
+                .content_type()
+                .map(|c| (c.c_type.as_ref(), c.c_subtype.as_deref())),
+            Some(("image", Some("png")))
+        );
+    }
+
+    #[test]
+    fn rejects_missing_directory_and_over_limit_attachments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Directory is rejected.
+        let mut with_dir = input();
+        with_dir.attachments = vec![dir.path().display().to_string()];
+        assert!(build_message(&account(), &with_dir, &ReplyHeaders::default()).is_err());
+
+        // Missing file is rejected.
+        let mut missing = input();
+        missing.attachments = vec![dir.path().join("nope.txt").display().to_string()];
+        assert!(build_message(&account(), &missing, &ReplyHeaders::default()).is_err());
+
+        // Total over size limit is rejected.
+        let f1 = dir.path().join("a.bin");
+        let f2 = dir.path().join("b.bin");
+        std::fs::write(&f1, vec![1u8; 600]).expect("write f1");
+        std::fs::write(&f2, vec![2u8; 600]).expect("write f2");
+        let mut over = input();
+        over.attachments = vec![f1.display().to_string(), f2.display().to_string()];
+        let err = build_message_with_limit(&account(), &over, &ReplyHeaders::default(), 1024)
+            .expect_err("over limit should fail");
+        assert!(err.to_string().contains("exceed"));
     }
 }

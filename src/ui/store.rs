@@ -1321,11 +1321,131 @@ impl Ui {
         );
     }
 
+    pub fn toggle_compose_cc(&mut self) {
+        let Some(Modal::Compose(form)) = &mut self.modal else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        if form.show_cc && form.cc.text.trim().is_empty() {
+            form.show_cc = false;
+            form.focus_field(super::ComposeFocus::To);
+        } else {
+            form.show_cc = true;
+            form.focus_field(super::ComposeFocus::Cc);
+        }
+    }
+
+    pub fn toggle_compose_bcc(&mut self) {
+        let Some(Modal::Compose(form)) = &mut self.modal else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        if form.show_bcc && form.bcc.text.trim().is_empty() {
+            form.show_bcc = false;
+            form.focus_field(super::ComposeFocus::To);
+        } else {
+            form.show_bcc = true;
+            form.focus_field(super::ComposeFocus::Bcc);
+        }
+    }
+
+    pub fn open_attach_dialog(&mut self, tx: &mut Tx) {
+        let Some(Modal::Compose(form)) = &self.modal else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let options = rune::FileDialogOptions {
+            title: "Attach file".into(),
+            ..Default::default()
+        };
+        tx.open_file(options, |ui: &mut Ui, result, _| {
+            ui.finish_attach_dialog(result);
+        });
+    }
+
+    fn finish_attach_dialog(
+        &mut self,
+        result: Result<Option<std::path::PathBuf>, rune::FileDialogError>,
+    ) {
+        let Some(Modal::Compose(form)) = &mut self.modal else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        match result {
+            Ok(None) => {}
+            Err(err) => {
+                form.error = Some(err.to_string());
+            }
+            Ok(Some(path)) => {
+                if form.attachments.iter().any(|a| a.path == path) {
+                    return;
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| path.display().to_string());
+                match std::fs::metadata(&path) {
+                    Ok(meta) if meta.is_file() => {
+                        form.attachments.push(super::ComposeAttachment {
+                            path,
+                            name,
+                            size_bytes: meta.len(),
+                        });
+                        if !form.attachments_over_limit() {
+                            form.error = None;
+                        }
+                    }
+                    Ok(_) => {
+                        form.error = Some(format!("Cannot attach {name}: not a regular file"));
+                    }
+                    Err(err) => {
+                        form.error = Some(format!("Could not read {name}: {err}"));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn remove_compose_attachment(&mut self, path: &std::path::Path) {
+        let Some(Modal::Compose(form)) = &mut self.modal else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        form.attachments.retain(|a| a.path != path);
+        if !form.attachments_over_limit() {
+            if let Some(err) = &form.error {
+                if err.contains("Attachments exceed") {
+                    form.error = None;
+                }
+            }
+        }
+    }
+
     pub fn send_message(&mut self) {
         let Some(Modal::Compose(form)) = &mut self.modal else {
             return;
         };
         if form.busy {
+            return;
+        }
+        if form.attachments_over_limit() {
+            let total = super::format::format_bytes(form.total_attachment_bytes() as f64);
+            let limit_mb = crate::send::MAX_ATTACHMENTS_BYTES / (1024 * 1024);
+            form.error = Some(format!(
+                "Attachments exceed the {limit_mb} MB limit ({total} total). Remove a file to send."
+            ));
             return;
         }
         let split = |t: &rune::TextEdit| super::compose::split_mailbox_list(&t.text);
@@ -1337,6 +1457,11 @@ impl Ui {
             subject: form.subject.text.clone(),
             body_text: form.body.text.clone(),
             reply_to_message_id: form.seed.reply_to_message_id,
+            attachments: form
+                .attachments
+                .iter()
+                .map(|a| a.path.display().to_string())
+                .collect(),
         };
         if input.to_addrs.is_empty() && input.cc_addrs.is_empty() && input.bcc_addrs.is_empty() {
             form.error = Some("Add at least one recipient".to_string());

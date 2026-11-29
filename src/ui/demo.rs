@@ -24,6 +24,7 @@ pub const SCENES: &[Scene] = &[
     ("unread", |s| s.filter = super::Filter::Unread),
     ("search", search),
     ("compose", compose),
+    ("compose-attachments", compose_attachments),
     ("reply", reply),
     ("palette", palette),
     ("move", move_picker),
@@ -364,6 +365,30 @@ fn compose(s: &mut Ui) {
     s.modal = Some(Modal::Compose(Box::new(ComposeForm::new(
         ComposeSeed::new_message("a1".into()),
     ))));
+}
+
+fn compose_attachments(s: &mut Ui) {
+    let mut form = ComposeForm::new(ComposeSeed::new_message("a1".into()));
+    form.to.replace_text("alex@example.com");
+    form.to.focused = false;
+    form.subject.replace_text("Q3 invoice & screenshot");
+    form.body.replace_text(
+        "Hi Alex,\n\nAttached the updated Q3 invoice PDF and the dashboard screenshot from this morning.\n\nLet me know if you need the raw CSV export as well and I'll send that over too.\n\nThanks,\nHarry",
+    );
+    form.body.focused = true;
+    form.attachments = vec![
+        super::ComposeAttachment {
+            path: std::path::PathBuf::from("/tmp/invoice-114-5521.pdf"),
+            name: "invoice-114-5521.pdf".into(),
+            size_bytes: 48_213,
+        },
+        super::ComposeAttachment {
+            path: std::path::PathBuf::from("/tmp/dashboard-screenshot.png"),
+            name: "dashboard-screenshot.png".into(),
+            size_bytes: 1_363_149,
+        },
+    ];
+    s.modal = Some(Modal::Compose(Box::new(form)));
 }
 
 fn reply(s: &mut Ui) {

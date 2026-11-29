@@ -247,6 +247,24 @@ pub enum UpdateBusy {
     Installing,
 }
 
+/// One local file queued to attach to the outgoing compose message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeAttachment {
+    pub path: std::path::PathBuf,
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+/// Which text field in the compose modal should hold focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeFocus {
+    To,
+    Cc,
+    Bcc,
+    Subject,
+    Body,
+}
+
 /// The compose dialog.
 pub struct ComposeForm {
     pub seed: ComposeSeed,
@@ -256,6 +274,9 @@ pub struct ComposeForm {
     pub bcc: TextEdit,
     pub subject: TextEdit,
     pub body: TextEdit,
+    pub show_cc: bool,
+    pub show_bcc: bool,
+    pub attachments: Vec<ComposeAttachment>,
     pub busy: bool,
     pub error: Option<String>,
 }
@@ -264,6 +285,7 @@ impl ComposeForm {
     pub fn new(seed: ComposeSeed) -> Self {
         let mut to = TextEdit::new(seed.to_addrs.join(", "));
         let mut body = TextEdit::new(seed.body_text.clone());
+        let show_cc = !seed.cc_addrs.is_empty();
         // A reply already has its recipients: start in the body, above the quote.
         if seed.reply_to_message_id.is_some() && !seed.to_addrs.is_empty() {
             body.focused = true;
@@ -279,9 +301,30 @@ impl ComposeForm {
             to,
             body,
             seed,
+            show_cc,
+            show_bcc: false,
+            attachments: Vec::new(),
             busy: false,
             error: None,
         }
+    }
+
+    pub fn total_attachment_bytes(&self) -> u64 {
+        self.attachments
+            .iter()
+            .fold(0u64, |acc, a| acc.saturating_add(a.size_bytes))
+    }
+
+    pub fn attachments_over_limit(&self) -> bool {
+        self.total_attachment_bytes() > crate::send::MAX_ATTACHMENTS_BYTES
+    }
+
+    pub fn focus_field(&mut self, which: ComposeFocus) {
+        self.to.focused = matches!(which, ComposeFocus::To);
+        self.cc.focused = matches!(which, ComposeFocus::Cc);
+        self.bcc.focused = matches!(which, ComposeFocus::Bcc);
+        self.subject.focused = matches!(which, ComposeFocus::Subject);
+        self.body.focused = matches!(which, ComposeFocus::Body);
     }
 }
 

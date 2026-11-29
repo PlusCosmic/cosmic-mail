@@ -256,6 +256,76 @@ fn reply_seeds_the_sender_and_quotes() {
 }
 
 #[test]
+fn compose_toggles_cc_bcc_and_attaches_removes_and_caps_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file_path = dir.path().join("notes.pdf");
+    std::fs::write(&file_path, b"pdf-content").expect("write temp file");
+
+    let mut rt = runtime(demo::state());
+    typed(&mut rt, "c");
+
+    // Cc and Bcc start collapsed; toggling opens and focuses them.
+    assert!(rt.find("compose-cc").is_none());
+    assert!(rt.find("compose-bcc").is_none());
+    click(&mut rt, "compose-toggle-cc");
+    assert!(rt.find("compose-cc").is_some());
+    click(&mut rt, "compose-toggle-bcc");
+    assert!(rt.find("compose-bcc").is_some());
+
+    // Clicking Attach opens a file dialog; resolving it adds the file and renders its chip.
+    click(&mut rt, "compose-attach");
+    assert!(rt.file_dialog().is_some());
+    rt.resolve_file_dialog(Some(file_path.clone()))
+        .expect("resolve open dialog");
+    step(&mut rt);
+    assert!(rt.find("compose-attachments").is_some());
+    assert!(rt.find("compose-att-0").is_some());
+
+    // Attaching the same file again deduplicates.
+    click(&mut rt, "compose-attach");
+    rt.resolve_file_dialog(Some(file_path.clone()))
+        .expect("resolve duplicate");
+    step(&mut rt);
+    if let Some(Modal::Compose(f)) = &rt.state.modal {
+        assert_eq!(f.attachments.len(), 1);
+        assert_eq!(f.attachments[0].name, "notes.pdf");
+        assert_eq!(f.attachments[0].size_bytes, 11);
+    } else {
+        panic!("compose closed");
+    }
+
+    // Over-limit attachment blocks Send with a clear error.
+    if let Some(Modal::Compose(f)) = &mut rt.state.modal {
+        f.to.replace_text("alex@example.com");
+        f.attachments.push(super::ComposeAttachment {
+            path: dir.path().join("huge.bin"),
+            name: "huge.bin".into(),
+            size_bytes: crate::send::MAX_ATTACHMENTS_BYTES,
+        });
+    }
+    step(&mut rt);
+    click(&mut rt, "compose-send");
+    if let Some(Modal::Compose(f)) = &rt.state.modal {
+        assert!(!f.busy);
+        assert!(f
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("exceed the 25 MB limit")));
+    } else {
+        panic!("compose closed");
+    }
+
+    // Removing the oversized chip clears the over-limit error; removing the first hides the dock.
+    click(&mut rt, "compose-att-remove-1");
+    if let Some(Modal::Compose(f)) = &rt.state.modal {
+        assert_eq!(f.attachments.len(), 1);
+        assert!(f.error.is_none());
+    }
+    click(&mut rt, "compose-att-remove-0");
+    assert!(rt.find("compose-attachments").is_none());
+}
+
+#[test]
 fn flag_and_read_toggle_optimistically() {
     let mut rt = runtime(demo::state());
     typed(&mut rt, "f");
