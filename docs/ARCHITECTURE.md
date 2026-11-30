@@ -152,6 +152,37 @@ interface SendMessageInput {
   bodyText: string;                     // plain-text message body
   replyToMessageId: number | null;      // local message rowid, never an arbitrary RFC header
   attachments?: string[];               // local file paths; defaults to [] when omitted
+  draftId?: number | null;              // local drafts.id to delete (locally + IMAP) once sent
+}
+
+interface Draft {                       // store.rs::DraftRow projection
+  id: number;                           // drafts.id rowid
+  accountId: string;
+  toAddrs: string[];
+  ccAddrs: string[];
+  bccAddrs: string[];
+  subject: string;
+  bodyText: string;
+  replyToMessageId: number | null;
+  attachments: string[];                // local file paths
+  messageId: string;                    // stable RFC 5322 <uuid@domain> for IMAP dedup/replace
+  remoteFolderId: number | null;        // folders.id of Drafts when synced to IMAP
+  remoteUid: number | null;             // last known IMAP UID in Drafts
+  updatedAt: string;                    // RFC 3339
+}
+
+interface SaveDraftInput {
+  id: number | null;                    // null to create, existing drafts.id to update
+  accountId: string;
+  toAddrs: string[];
+  ccAddrs: string[];
+  bccAddrs: string[];
+  subject: string;
+  bodyText: string;
+  replyToMessageId: number | null;
+  attachments: string[];
+  remoteFolderId?: number | null;       // set when adopting a remote IMAP draft
+  remoteUid?: number | null;
 }
 
 interface Settings {                    // settings.rs::Settings — global preferences
@@ -215,7 +246,11 @@ interface UpdateInfo {
 | `move_message` | `messageId: number, targetFolderId: number` | `void` (server move to another folder of the **same** account; removes the local row; emits `mail:messages-updated` for both folders) |
 | `archive_message` | `messageId: number` | `void` (moves to the account's `archive`-role folder; errors if none) |
 | `delete_message` | `messageId: number` | `void` (permanent delete when the source folder role is `trash`, otherwise moves to the `trash`-role folder; errors if no trash folder) |
-| `send_message` | `input: SendMessageInput` | `void` (submits through the selected account's SMTP server) |
+| `send_message` | `input: SendMessageInput` | `void` (submits through the selected account's SMTP server; cleans up `draftId` locally + on IMAP when set) |
+| `list_drafts` | `accountId: string` | `Draft[]` (updated_at DESC; local drafts for the account) |
+| `save_draft` | `input: SaveDraftInput` | `Draft` (synchronous local SQLite upsert; assigns a stable `messageId` on creation) |
+| `sync_draft` | `draftId: number` | `Draft` (best-effort IMAP `APPEND (\Draft \Seen)` to the account's `drafts`-role folder, locating the new UID via `UID SEARCH HEADER Message-ID`, deleting any previous `remoteUid`, and updating `remoteFolderId`/`remoteUid`) |
+| `delete_draft` | `draftId: number` | `void` (deletes the local draft immediately and best-effort expunges its `remoteUid` from IMAP `Drafts` when present) |
 | `sync_folder` | `folderId: number` | `void` (triggers refresh; progress via events) |
 | `sync_account` | `accountId: string` | `void` |
 | `test_notification` | — | `void` (sends a sample notification, with sound per `Settings.notificationSound`) |
@@ -327,6 +362,26 @@ CREATE TABLE IF NOT EXISTS shipments (
   detected_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_shipments_message ON shipments(message_id);
+
+-- Local compose drafts, with optional IMAP `\Drafts` sync metadata.
+-- `message_id` is generated once per draft and reused across saves so IMAP
+-- sync can locate the newly appended UID and avoid duplicates.
+CREATE TABLE IF NOT EXISTS drafts (
+  id INTEGER PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  to_addrs TEXT NOT NULL DEFAULT '[]',
+  cc_addrs TEXT NOT NULL DEFAULT '[]',
+  bcc_addrs TEXT NOT NULL DEFAULT '[]',
+  subject TEXT NOT NULL DEFAULT '',
+  body_text TEXT NOT NULL DEFAULT '',
+  reply_to_message_id INTEGER,
+  attachments TEXT NOT NULL DEFAULT '[]',
+  message_id TEXT NOT NULL,
+  remote_folder_id INTEGER,
+  remote_uid INTEGER,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_drafts_account_updated ON drafts(account_id, updated_at DESC);
 
 -- Local full-text search index (SQLite FTS5, external-content over `messages`).
 -- Searches the local cache only — never the server. Created once, guarded on
@@ -637,6 +692,18 @@ files separately, so a release can lack this platform's file.
   full deduplicated `References` chain (`<ancestors...> <parent>`), normalizing angle brackets and
   filtering any unsafe/CR/LF values. Overlong chains are capped (retaining the thread root plus the
   most recent ancestors).
+- Draft saving (`drafts` table + best-effort IMAP `\Drafts` sync):
+  - Compose auto-saves dirty edits locally in SQLite after a short debounce (~1.5s) and immediately
+    on close (`Esc`, `×`, or **Save & close**); closing an untouched empty compose creates no draft.
+  - On close/save, the UI triggers best-effort `sync_draft`, which builds an RFC 5322 draft (keeping
+    `Bcc` and tolerating empty/partial recipients), `APPEND`s it with `(\Draft \Seen)` to the
+    account's `drafts`-role folder, resolves the new UID via `UID SEARCH HEADER Message-ID`, deletes
+    the previous `remoteUid` so copies do not pile up, and records `(remoteFolderId, remoteUid)`.
+  - **Discard** (`delete_draft`) and successful **Send** (`SendMessageInput.draftId`) delete the
+    local row immediately and best-effort remove `remoteUid` from IMAP `\Drafts`.
+  - When viewing an account's `Drafts` folder, local drafts appear alongside synced remote drafts
+    (deduplicated by `remoteFolderId`/`remoteUid`), and both local and remote drafts can be resumed
+    directly into Compose (`e` / **Continue editing**) or discarded.
 - After SMTP acceptance, generic IMAP accounts (`AccountKind::Imap`) best-effort `APPEND` the
   formatted RFC 5322 message (`Bcc` already stripped, `\Seen` flag set) to the account's `sent`-role
   folder when one exists, and refresh that folder's tail so the new sent copy appears with its real

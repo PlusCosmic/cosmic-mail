@@ -18,7 +18,10 @@ use crate::events::AppEvent;
 use crate::settings::Settings;
 use crate::sync::SyncState;
 use crate::update::{UpdateInfo, UpdateMethod, UpdateMode};
-use crate::wire::{AttachmentInfo, Folder, ImapAccountInput, MessageSummary, SendMessageInput};
+use crate::wire::{
+    AttachmentInfo, Draft, Folder, ImapAccountInput, MessageSummary, SaveDraftInput,
+    SendMessageInput,
+};
 
 /// Which list a page was fetched for; a result lands only if it still matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,12 +46,84 @@ pub fn next_selection_id(ids: &[i64], removed: i64) -> Option<i64> {
 impl Ui {
     // ---- Derived ----------------------------------------------------------
 
+    pub fn is_drafts_folder(&self) -> bool {
+        !self.unified && self.selected_folder().is_some_and(|f| f.role == "drafts")
+    }
+
+    /// Local drafts visible in the current Drafts folder (filtered by query).
+    pub fn visible_drafts(&self) -> Vec<&Draft> {
+        if !self.is_drafts_folder() {
+            return Vec::new();
+        }
+        let Some(account_id) = self.selected_account.as_deref() else {
+            return Vec::new();
+        };
+        let Some(list) = self.drafts.get(account_id) else {
+            return Vec::new();
+        };
+        if self.filter == Filter::Flagged {
+            return Vec::new();
+        }
+        let q = self.query.text.trim().to_lowercase();
+        list.iter()
+            .filter(|d| {
+                q.is_empty()
+                    || d.subject.to_lowercase().contains(&q)
+                    || d.body_text.to_lowercase().contains(&q)
+                    || d.to_addrs.iter().any(|a| a.to_lowercase().contains(&q))
+                    || d.cc_addrs.iter().any(|a| a.to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    pub fn selected_draft(&self) -> Option<&Draft> {
+        let id = self.selected_draft?;
+        self.visible_drafts().into_iter().find(|d| d.id == id)
+    }
+
+    /// Total draft count shown beside a `drafts`-role folder in the sidebar:
+    /// combines local drafts with any non-deduplicated server drafts.
+    pub fn drafts_count_for_folder(&self, folder: &Folder) -> u32 {
+        let local = self
+            .drafts
+            .get(&folder.account_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let synced_here = local
+            .iter()
+            .filter(|d| d.remote_folder_id == Some(folder.id) && d.remote_uid.is_some())
+            .count() as u32;
+        let unsynced = (local.len() as u32).saturating_sub(synced_here);
+        (folder.total_count.max(0) as u32)
+            .max(synced_here)
+            .saturating_add(unsynced)
+    }
+
     /// Messages after the filter chip and live query — what the list shows
-    /// and keyboard navigation walks.
+    /// and keyboard navigation walks (excluding synced remote Drafts rows
+    /// that already have a local [`Draft`] entry).
     pub fn visible_messages(&self) -> Vec<&MessageSummary> {
         let q = self.query.text.trim().to_lowercase();
+        let drafts_for_dedup: Option<&[Draft]> = if self.is_drafts_folder() {
+            self.selected_account
+                .as_deref()
+                .and_then(|acc| self.drafts.get(acc))
+                .map(Vec::as_slice)
+        } else {
+            None
+        };
         self.messages
             .iter()
+            .filter(|m| {
+                if let Some(drafts) = drafts_for_dedup {
+                    if drafts.iter().any(|d| {
+                        d.remote_folder_id == Some(m.folder_id) && d.remote_uid == Some(m.uid)
+                    }) {
+                        return false;
+                    }
+                }
+                true
+            })
             .filter(|m| match self.filter {
                 Filter::All => true,
                 // Keep the selected message visible once read, so opening it
@@ -70,10 +145,20 @@ impl Ui {
         self.visible_messages().into_iter().find(|m| m.id == id)
     }
 
-    /// Index of the selection within the visible messages.
+    /// Index of the selection within the combined visible rows (local drafts
+    /// first, then visible messages).
     pub fn selected_index(&self) -> Option<usize> {
+        let drafts = self.visible_drafts();
+        if let Some(id) = self.selected_draft {
+            if let Some(pos) = drafts.iter().position(|d| d.id == id) {
+                return Some(pos);
+            }
+        }
         let id = self.selected_message?;
-        self.visible_messages().iter().position(|m| m.id == id)
+        self.visible_messages()
+            .iter()
+            .position(|m| m.id == id)
+            .map(|i| drafts.len() + i)
     }
 
     pub fn folder(&self, folder_id: i64) -> Option<&Folder> {
@@ -232,11 +317,15 @@ impl Ui {
                         )
                     })
                     .collect();
-                Ok::<_, crate::error::AppError>((accounts, folders))
+                let drafts: Vec<_> = accounts
+                    .iter()
+                    .map(|a| (a.id.clone(), b.list_drafts(&a.id).unwrap_or_default()))
+                    .collect();
+                Ok::<_, crate::error::AppError>((accounts, folders, drafts))
             },
             |ui, result, _| {
                 ui.loading_accounts = false;
-                let Ok((accounts, folders)) = result else {
+                let Ok((accounts, folders, drafts)) = result else {
                     ui.accounts.clear();
                     return;
                 };
@@ -247,7 +336,12 @@ impl Ui {
                         ui.folders.insert(id, list);
                     }
                 }
+                for (id, list) in drafts {
+                    ui.drafts.insert(id, list);
+                }
                 ui.folders
+                    .retain(|id, _| accounts.iter().any(|a| &a.id == id));
+                ui.drafts
                     .retain(|id, _| accounts.iter().any(|a| &a.id == id));
                 // An account removed from outside the UI (Postmaster) takes its view with it,
                 // as Remove in Settings does.
@@ -642,6 +736,7 @@ impl Ui {
 
     fn clear_reader(&mut self) {
         self.selected_message = None;
+        self.selected_draft = None;
         self.body = None;
         self.body_lines.clear();
         self.reset_mail_layout();
@@ -670,6 +765,11 @@ impl Ui {
         self.search_active = false;
         self.search_query.clear();
         self.reset_list();
+        if self.is_drafts_folder() {
+            if let Some(first_id) = self.visible_drafts().first().map(|d| d.id) {
+                self.selected_draft = Some(first_id);
+            }
+        }
         self.fetch_page(false);
     }
 
@@ -686,6 +786,11 @@ impl Ui {
         self.search_active = false;
         self.search_query.clear();
         self.reset_list();
+        if self.is_drafts_folder() {
+            if let Some(first_id) = self.visible_drafts().first().map(|d| d.id) {
+                self.selected_draft = Some(first_id);
+            }
+        }
         self.fetch_page(false);
     }
 
@@ -722,6 +827,11 @@ impl Ui {
         // indicator carries the term instead.
         self.query.replace_text("");
         self.reset_list();
+        if self.is_drafts_folder() {
+            if let Some(first_id) = self.visible_drafts().first().map(|d| d.id) {
+                self.selected_draft = Some(first_id);
+            }
+        }
         self.fetch_page(false);
     }
 
@@ -733,6 +843,11 @@ impl Ui {
         self.search_active = false;
         self.search_query.clear();
         self.reset_list();
+        if self.is_drafts_folder() {
+            if let Some(first_id) = self.visible_drafts().first().map(|d| d.id) {
+                self.selected_draft = Some(first_id);
+            }
+        }
         self.fetch_page(false);
     }
 
@@ -958,7 +1073,7 @@ impl Ui {
     }
 
     fn select_last(&mut self, tx: &mut Tx) {
-        let n = self.visible_messages().len();
+        let n = self.visible_drafts().len() + self.visible_messages().len();
         if n > 0 {
             self.select_index(n - 1, tx);
         }
@@ -1001,15 +1116,25 @@ impl Ui {
         );
     }
 
-    /// Select (and open) the visible message at `index`, clamped.
+    /// Select (and open) the visible row at `index` (drafts first, then
+    /// messages), clamped.
     pub fn select_index(&mut self, index: usize, tx: &mut Tx) {
-        let visible = self.visible_messages();
-        if visible.is_empty() {
+        let draft_ids: Vec<i64> = self.visible_drafts().iter().map(|d| d.id).collect();
+        let msg_ids: Vec<i64> = self.visible_messages().iter().map(|m| m.id).collect();
+        let total = draft_ids.len() + msg_ids.len();
+        if total == 0 {
             return;
         }
-        let id = visible[index.min(visible.len() - 1)].id;
-        self.select_message(id);
-        tx.scroll_into_view(format!("msg-{id}"));
+        let clamped = index.min(total - 1);
+        if clamped < draft_ids.len() {
+            let id = draft_ids[clamped];
+            self.select_draft(id);
+            tx.scroll_into_view(format!("draft-{id}"));
+        } else {
+            let id = msg_ids[clamped - draft_ids.len()];
+            self.select_message(id);
+            tx.scroll_into_view(format!("msg-{id}"));
+        }
     }
 
     /// Open a message: fetch its body and shipments, then mark it read.
@@ -1020,6 +1145,7 @@ impl Ui {
         if self.selected_message == Some(id) && (self.body.is_some() || self.loading_body) {
             return;
         }
+        self.selected_draft = None;
         self.selected_message = Some(id);
         self.body = None;
         self.body_lines.clear();
@@ -1448,6 +1574,7 @@ impl Ui {
             ));
             return;
         }
+        let draft_id = form.draft_id;
         let split = |t: &rune::TextEdit| super::compose::split_mailbox_list(&t.text);
         let input = SendMessageInput {
             account_id: form.account_id.clone(),
@@ -1462,6 +1589,7 @@ impl Ui {
                 .iter()
                 .map(|a| a.path.display().to_string())
                 .collect(),
+            draft_id,
         };
         if input.to_addrs.is_empty() && input.cc_addrs.is_empty() && input.bcc_addrs.is_empty() {
             form.error = Some("Add at least one recipient".to_string());
@@ -1471,8 +1599,11 @@ impl Ui {
         form.busy = true;
         self.spawn(
             move |b| async move { b.send_message(input).await },
-            |ui, result, _| match result {
+            move |ui, result, _| match result {
                 Ok(()) => {
+                    if let Some(id) = draft_id {
+                        ui.remove_draft_from_state(id);
+                    }
                     if matches!(ui.modal, Some(Modal::Compose(_))) {
                         ui.modal = None;
                     }
@@ -1487,6 +1618,213 @@ impl Ui {
                 },
             },
         );
+    }
+
+    // ---- Drafts -----------------------------------------------------------
+
+    /// Select a local draft in the Drafts folder for preview in the reader.
+    pub fn select_draft(&mut self, id: i64) {
+        self.clear_reader();
+        self.selected_draft = Some(id);
+    }
+
+    /// Open a local draft in Compose.
+    pub fn open_draft(&mut self, id: i64) {
+        let found = self
+            .drafts
+            .values()
+            .flat_map(|list| list.iter())
+            .find(|d| d.id == id)
+            .cloned();
+        if let Some(draft) = found {
+            self.modal = Some(Modal::Compose(Box::new(super::ComposeForm::from_draft(
+                &draft,
+            ))));
+        }
+    }
+
+    /// Resume editing the currently selected draft (local or remote IMAP draft).
+    pub fn continue_editing_selected(&mut self) {
+        if let Some(id) = self.selected_draft {
+            self.open_draft(id);
+            return;
+        }
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let is_remote_draft = self
+            .folder(msg.folder_id)
+            .is_some_and(|f| f.role == "drafts");
+        if !is_remote_draft {
+            return;
+        }
+        let body = self.body.as_ref().filter(|b| b.id == msg.id);
+        let seed = ComposeSeed {
+            account_id: msg.account_id.clone(),
+            to_addrs: body.map(|b| b.to_addrs.clone()).unwrap_or_default(),
+            cc_addrs: body.map(|b| b.cc_addrs.clone()).unwrap_or_default(),
+            subject: msg.subject.clone(),
+            body_text: body
+                .and_then(|b| b.text.clone())
+                .unwrap_or_else(|| msg.snippet.clone()),
+            reply_to_message_id: None,
+        };
+        let mut form = super::ComposeForm::new(seed);
+        form.remote_folder_id = Some(msg.folder_id);
+        form.remote_uid = Some(msg.uid);
+        if !form.to.text.trim().is_empty() {
+            form.focus_field(super::ComposeFocus::Body);
+        }
+        self.modal = Some(Modal::Compose(Box::new(form)));
+    }
+
+    /// Persist the open Compose dialog locally as a draft (synchronously via
+    /// SQLite when a backend is attached, or in-memory in demo/test mode).
+    /// Returns the draft's id when saved.
+    pub fn save_compose_draft_local(&mut self) -> Option<i64> {
+        let Some(Modal::Compose(form)) = &self.modal else {
+            return None;
+        };
+        if form.busy || form.is_empty() || !form.has_user_edits() {
+            return form.draft_id;
+        }
+        let split = |t: &rune::TextEdit| super::compose::split_mailbox_list(&t.text);
+        let input = SaveDraftInput {
+            id: form.draft_id,
+            account_id: form.account_id.clone(),
+            to_addrs: split(&form.to),
+            cc_addrs: split(&form.cc),
+            bcc_addrs: split(&form.bcc),
+            subject: form.subject.text.clone(),
+            body_text: form.body.text.clone(),
+            reply_to_message_id: form.seed.reply_to_message_id,
+            attachments: form
+                .attachments
+                .iter()
+                .map(|a| a.path.display().to_string())
+                .collect(),
+            remote_folder_id: form.remote_folder_id,
+            remote_uid: form.remote_uid,
+        };
+        let saved = if let Some(backend) = &self.backend {
+            match backend.save_draft(input) {
+                Ok(draft) => draft,
+                Err(err) => {
+                    tracing::warn!(error = %err, "local draft save failed");
+                    return None;
+                }
+            }
+        } else {
+            // Headless / demo mode without a backend: persist in-memory.
+            let id = input.id.unwrap_or_else(|| {
+                self.drafts
+                    .values()
+                    .flat_map(|list| list.iter().map(|d| d.id))
+                    .max()
+                    .unwrap_or(0)
+                    + 1
+            });
+            Draft {
+                id,
+                account_id: input.account_id,
+                to_addrs: input.to_addrs,
+                cc_addrs: input.cc_addrs,
+                bcc_addrs: input.bcc_addrs,
+                subject: input.subject,
+                body_text: input.body_text,
+                reply_to_message_id: input.reply_to_message_id,
+                attachments: input.attachments,
+                message_id: format!("<draft-{id}@local>"),
+                remote_folder_id: input.remote_folder_id,
+                remote_uid: input.remote_uid,
+                updated_at: chrono::Utc::now().to_rfc3339(),
+            }
+        };
+
+        let id = saved.id;
+        self.upsert_draft_in_state(saved);
+        if let Some(Modal::Compose(form)) = &mut self.modal {
+            form.draft_id = Some(id);
+            let snap = form.snapshot();
+            form.last_saved_snapshot = snap.clone();
+            form.last_seen_snapshot = snap;
+            form.autosave_at = None;
+        }
+        Some(id)
+    }
+
+    /// Close Compose, auto-saving locally and kicking off best-effort IMAP
+    /// `\Drafts` sync when the user made edits. Untouched empty forms close
+    /// silently without creating a draft.
+    pub fn close_compose_and_save(&mut self) {
+        let should_save = match &self.modal {
+            Some(Modal::Compose(f)) if f.busy => return,
+            Some(Modal::Compose(f)) => f.has_user_edits() && !f.is_empty(),
+            _ => false,
+        };
+        if !should_save {
+            self.modal = None;
+            return;
+        }
+        let draft_id = self.save_compose_draft_local();
+        self.modal = None;
+        if let Some(id) = draft_id {
+            self.toast("Draft saved", false);
+            self.spawn(
+                move |b| async move { b.sync_draft(id).await },
+                |ui, result, _| match result {
+                    Ok(synced) => ui.upsert_draft_in_state(synced),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "background IMAP draft sync failed");
+                    }
+                },
+            );
+        }
+    }
+
+    /// Discard the open Compose draft (deletes locally + on IMAP) and close.
+    pub fn discard_compose_draft(&mut self) {
+        let draft_id = match &self.modal {
+            Some(Modal::Compose(f)) if f.busy => return,
+            Some(Modal::Compose(f)) => f.draft_id,
+            _ => return,
+        };
+        self.modal = None;
+        if let Some(id) = draft_id {
+            self.discard_draft(id);
+        }
+    }
+
+    /// Discard a saved local draft (and best-effort expunge its remote copy).
+    pub fn discard_draft(&mut self, id: i64) {
+        self.remove_draft_from_state(id);
+        self.toast("Draft discarded", false);
+        self.spawn(
+            move |b| async move { b.delete_draft(id).await },
+            |_, result, _| {
+                if let Err(err) = result {
+                    tracing::warn!(error = %err, "failed to delete draft");
+                }
+            },
+        );
+    }
+
+    fn upsert_draft_in_state(&mut self, draft: Draft) {
+        // Remove from any previous account bucket in case the user switched `From`.
+        for list in self.drafts.values_mut() {
+            list.retain(|d| d.id != draft.id);
+        }
+        let list = self.drafts.entry(draft.account_id.clone()).or_default();
+        list.insert(0, draft);
+    }
+
+    fn remove_draft_from_state(&mut self, id: i64) {
+        for list in self.drafts.values_mut() {
+            list.retain(|d| d.id != id);
+        }
+        if self.selected_draft == Some(id) {
+            self.selected_draft = self.visible_drafts().first().map(|d| d.id);
+        }
     }
 
     pub fn save_attachment(&mut self, attachment: &AttachmentInfo) {
@@ -1710,11 +2048,11 @@ impl Ui {
     }
 
     pub fn close_modal(&mut self) {
-        let busy = match &self.modal {
-            Some(Modal::AddAccount(f)) => f.busy,
-            Some(Modal::Compose(f)) => f.busy,
-            _ => false,
-        };
+        if matches!(self.modal, Some(Modal::Compose(_))) {
+            self.close_compose_and_save();
+            return;
+        }
+        let busy = matches!(&self.modal, Some(Modal::AddAccount(f)) if f.busy);
         if !busy {
             self.modal = None;
         }

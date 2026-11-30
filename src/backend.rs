@@ -21,8 +21,8 @@ use crate::sync::imap as sync_imap;
 use crate::sync::SyncManager;
 use crate::update::{self, Found, Prepared, Relaunch, UpdateInfo, UpdateMode, Version};
 use crate::wire::{
-    AttachmentInfo, Folder, ImapAccountInput, MessageBody, MessageSummary, SendMessageInput,
-    Shipment,
+    AttachmentInfo, Draft, Folder, ImapAccountInput, MessageBody, MessageSummary, SaveDraftInput,
+    SendMessageInput, Shipment,
 };
 
 /// A thread-safe handle to the single SQLite connection.
@@ -846,6 +846,202 @@ impl Backend {
                         error = %err,
                         "message sent via SMTP, but failed to append copy to Sent folder"
                     );
+                }
+            }
+        }
+
+        if let Some(draft_id) = input.draft_id {
+            if let Err(err) = self.delete_draft(draft_id).await {
+                tracing::warn!(
+                    draft_id,
+                    error = %err,
+                    "message sent via SMTP, but failed to clean up saved draft"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// List all local compose drafts for an account, newest updated first.
+    pub fn list_drafts(&self, account_id: &str) -> AppResult<Vec<Draft>> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AppError::msg("db lock poisoned"))?;
+        let rows = store::list_drafts(&conn, account_id).map_err(AppError::from)?;
+        Ok(rows.into_iter().map(Draft::from).collect())
+    }
+
+    /// Create or update a local compose draft synchronously in SQLite.
+    pub fn save_draft(&self, input: SaveDraftInput) -> AppResult<Draft> {
+        let account = load_account(&input.account_id)?;
+        let message_id = crate::send::generate_message_id(&account.email);
+        let updated_at = chrono::Utc::now().to_rfc3339();
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AppError::msg("db lock poisoned"))?;
+        let row = store::upsert_draft(
+            &conn,
+            &store::DraftUpsert {
+                id: input.id,
+                account_id: &input.account_id,
+                to_addrs: &input.to_addrs,
+                cc_addrs: &input.cc_addrs,
+                bcc_addrs: &input.bcc_addrs,
+                subject: &input.subject,
+                body_text: &input.body_text,
+                reply_to_message_id: input.reply_to_message_id,
+                attachments: &input.attachments,
+                message_id: &message_id,
+                remote_folder_id: input.remote_folder_id,
+                remote_uid: input.remote_uid,
+                updated_at: &updated_at,
+            },
+        )
+        .map_err(AppError::from)?;
+        Ok(Draft::from(row))
+    }
+
+    /// Best-effort sync of a local draft to the account's IMAP `\Drafts` folder:
+    /// `APPEND`s with `(\Draft \Seen)`, resolves the new UID via `Message-ID`,
+    /// expunges any previous `remote_uid`, and persists the updated remote location.
+    pub async fn sync_draft(&self, draft_id: i64) -> AppResult<Draft> {
+        let (draft, drafts_folder, reply_headers) = {
+            let conn = self
+                .db
+                .lock()
+                .map_err(|_| AppError::msg("db lock poisoned"))?;
+            let row = store::get_draft(&conn, draft_id)
+                .map_err(AppError::from)?
+                .ok_or_else(|| AppError::msg("draft not found"))?;
+            let drafts_folder =
+                store::find_folder_by_role(&conn, &row.account_id, store::FolderRole::Drafts)
+                    .map_err(AppError::from)?;
+            let reply_headers = if let Some(parent_id) = row.reply_to_message_id {
+                store::get_reply_metadata(&conn, parent_id)
+                    .map_err(AppError::from)?
+                    .filter(|m| m.account_id == row.account_id)
+                    .map(|m| crate::send::ReplyHeaders {
+                        in_reply_to: m.message_id,
+                        references: m.references,
+                    })
+                    .unwrap_or_default()
+            } else {
+                crate::send::ReplyHeaders::default()
+            };
+            (Draft::from(row), drafts_folder, reply_headers)
+        };
+
+        let Some(folder) = drafts_folder else {
+            // No server-side Drafts folder: keep the local draft as-is.
+            return Ok(draft);
+        };
+
+        let account = load_account(&draft.account_id)?;
+        let raw = crate::send::build_draft_rfc822(&account, &draft, &reply_headers)
+            .map_err(AppError::from)?;
+
+        let mut session = sync_imap::connect(&account).await.map_err(AppError::from)?;
+        sync_imap::append_message(&mut session, &folder.name, Some("(\\Draft \\Seen)"), &raw)
+            .await
+            .map_err(AppError::from)?;
+
+        let new_uid = match sync_imap::select(&mut session, &folder.name).await {
+            Ok(()) => {
+                let found = sync_imap::find_uid_by_message_id(&mut session, &draft.message_id)
+                    .await
+                    .unwrap_or(None);
+                // Replace the previous remote copy so re-saves don't accumulate copies.
+                if let Some(old_uid) = draft.remote_uid {
+                    if draft.remote_folder_id == Some(folder.id) && Some(old_uid) != found {
+                        if let Err(err) = sync_imap::delete_permanently(&mut session, old_uid).await
+                        {
+                            tracing::debug!(
+                                draft_id,
+                                old_uid,
+                                error = %err,
+                                "could not delete superseded remote draft copy"
+                            );
+                        } else if let Ok(conn) = self.db.lock() {
+                            let _ = store::remove_message_by_uid(&conn, folder.id, old_uid);
+                        }
+                    }
+                }
+                found
+            }
+            Err(err) => {
+                tracing::debug!(
+                    draft_id,
+                    folder = %folder.name,
+                    error = %err,
+                    "draft appended, but could not select Drafts to locate new UID"
+                );
+                None
+            }
+        };
+        let _ = session.logout().await;
+
+        let updated = {
+            let conn = self
+                .db
+                .lock()
+                .map_err(|_| AppError::msg("db lock poisoned"))?;
+            let _ = store::set_draft_remote(&conn, draft.id, folder.id, new_uid);
+            store::get_draft(&conn, draft.id)
+                .map_err(AppError::from)?
+                .map(Draft::from)
+        };
+        self.emit_messages_updated(folder.id);
+        Ok(updated.unwrap_or(draft))
+    }
+
+    /// Delete a local draft immediately and best-effort expunge its remote copy
+    /// from IMAP `\Drafts` when present.
+    pub async fn delete_draft(&self, draft_id: i64) -> AppResult<()> {
+        let deleted = {
+            let conn = self
+                .db
+                .lock()
+                .map_err(|_| AppError::msg("db lock poisoned"))?;
+            store::delete_draft(&conn, draft_id).map_err(AppError::from)?
+        };
+        let Some(row) = deleted else {
+            return Ok(());
+        };
+
+        if let (Some(folder_id), Some(uid)) = (row.remote_folder_id, row.remote_uid) {
+            let folder_name = {
+                let conn = self
+                    .db
+                    .lock()
+                    .map_err(|_| AppError::msg("db lock poisoned"))?;
+                store::get_folder(&conn, folder_id)
+                    .map_err(AppError::from)?
+                    .map(|f| f.name)
+            };
+            if let (Some(folder_name), Ok(account)) = (folder_name, load_account(&row.account_id)) {
+                let cleanup: anyhow::Result<()> = async {
+                    let mut session = sync_imap::connect(&account).await?;
+                    sync_imap::select(&mut session, &folder_name).await?;
+                    sync_imap::delete_permanently(&mut session, uid).await?;
+                    let _ = session.logout().await;
+                    Ok(())
+                }
+                .await;
+                if let Err(err) = cleanup {
+                    tracing::warn!(
+                        draft_id,
+                        folder = %folder_name,
+                        uid,
+                        error = %err,
+                        "deleted local draft, but failed to remove remote copy from IMAP Drafts"
+                    );
+                } else {
+                    if let Ok(conn) = self.db.lock() {
+                        let _ = store::remove_message_by_uid(&conn, folder_id, uid);
+                    }
+                    self.emit_messages_updated(folder_id);
                 }
             }
         }

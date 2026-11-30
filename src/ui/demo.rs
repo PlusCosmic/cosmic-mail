@@ -6,7 +6,7 @@
 use crate::accounts::{AccountKind, AccountPublic, ImapTls};
 use crate::settings::AccountMarker;
 use crate::sync::SyncState;
-use crate::wire::{AttachmentInfo, Folder, MessageBody, MessageSummary, Shipment};
+use crate::wire::{AttachmentInfo, Draft, Folder, MessageBody, MessageSummary, Shipment};
 
 use super::compose::ComposeSeed;
 use super::theme::Appearance;
@@ -25,6 +25,8 @@ pub const SCENES: &[Scene] = &[
     ("search", search),
     ("compose", compose),
     ("compose-attachments", compose_attachments),
+    ("compose-draft", compose_draft),
+    ("drafts", drafts_folder),
     ("reply", reply),
     ("palette", palette),
     ("move", move_picker),
@@ -389,6 +391,66 @@ fn compose_attachments(s: &mut Ui) {
         },
     ];
     s.modal = Some(Modal::Compose(Box::new(form)));
+}
+
+fn sample_draft() -> Draft {
+    Draft {
+        id: 1,
+        account_id: "a1".into(),
+        to_addrs: vec!["alex@example.com".into()],
+        cc_addrs: Vec::new(),
+        bcc_addrs: Vec::new(),
+        subject: "Q3 invoice & screenshot".into(),
+        body_text: "Hi Alex,\n\nAttached the updated Q3 invoice PDF and the dashboard screenshot from this morning.\n\nLet me know if you need the raw CSV export as well.".into(),
+        reply_to_message_id: None,
+        attachments: vec![
+            "/tmp/invoice-114-5521.pdf".into(),
+            "/tmp/dashboard-screenshot.png".into(),
+        ],
+        message_id: "<draft-1@pluscosmic.dev>".into(),
+        remote_folder_id: Some(3),
+        remote_uid: Some(50),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    }
+}
+
+fn compose_draft(s: &mut Ui) {
+    let draft = sample_draft();
+    let mut form = ComposeForm::from_draft(&draft);
+    if let Some(a) = form.attachments.get_mut(0) {
+        a.size_bytes = 48_213;
+    }
+    if let Some(a) = form.attachments.get_mut(1) {
+        a.size_bytes = 1_363_149;
+    }
+    s.drafts.insert("a1".into(), vec![draft]);
+    s.modal = Some(Modal::Compose(Box::new(form)));
+}
+
+fn drafts_folder(s: &mut Ui) {
+    let draft = sample_draft();
+    s.drafts.insert("a1".into(), vec![draft]);
+    s.unified = false;
+    s.has_more = false;
+    s.selected_account = Some("a1".into());
+    s.selected_folder = Some(3);
+    s.selected_message = None;
+    s.selected_draft = Some(1);
+    s.body = None;
+    s.messages = vec![MessageSummary {
+        id: 501,
+        account_id: "a1".into(),
+        folder_id: 3,
+        uid: 51,
+        subject: "Re: Thursday's review".into(),
+        from_name: "Harry".into(),
+        from_addr: "harry@pluscosmic.dev".into(),
+        date: (chrono::Utc::now() - chrono::Duration::hours(18)).to_rfc3339(),
+        snippet: "Draft created on another device — select and press e to edit…".into(),
+        seen: true,
+        flagged: false,
+        has_attachments: false,
+    }];
 }
 
 fn reply(s: &mut Ui) {
