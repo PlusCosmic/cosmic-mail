@@ -146,6 +146,24 @@ CREATE TABLE IF NOT EXISTS shipments (
   detected_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_shipments_message ON shipments(message_id);
+
+-- Local compose drafts, with optional IMAP `\Drafts` sync metadata.
+CREATE TABLE IF NOT EXISTS drafts (
+  id INTEGER PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  to_addrs TEXT NOT NULL DEFAULT '[]',
+  cc_addrs TEXT NOT NULL DEFAULT '[]',
+  bcc_addrs TEXT NOT NULL DEFAULT '[]',
+  subject TEXT NOT NULL DEFAULT '',
+  body_text TEXT NOT NULL DEFAULT '',
+  reply_to_message_id INTEGER,
+  attachments TEXT NOT NULL DEFAULT '[]',
+  message_id TEXT NOT NULL,
+  remote_folder_id INTEGER,
+  remote_uid INTEGER,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_drafts_account_updated ON drafts(account_id, updated_at DESC);
 "#,
     )
     .context("creating schema")?;
@@ -1503,8 +1521,230 @@ pub fn min_uid(conn: &Connection, folder_id: i64) -> Result<u32> {
     Ok(v as u32)
 }
 
-/// Delete cached messages and folders for an account (used on account removal).
+/// Remove a cached message by `(folder_id, uid)` (e.g. after expunging an old remote draft).
+pub fn remove_message_by_uid(conn: &Connection, folder_id: i64, uid: u32) -> Result<bool> {
+    let id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM messages WHERE folder_id = ?1 AND uid = ?2",
+            params![folder_id, uid as i64],
+            |r| r.get(0),
+        )
+        .optional()
+        .context("looking up message by folder and uid")?;
+    if let Some(id) = id {
+        remove_message(conn, id)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// A persisted compose draft row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftRow {
+    pub id: i64,
+    pub account_id: String,
+    pub to_addrs: Vec<String>,
+    pub cc_addrs: Vec<String>,
+    pub bcc_addrs: Vec<String>,
+    pub subject: String,
+    pub body_text: String,
+    pub reply_to_message_id: Option<i64>,
+    pub attachments: Vec<String>,
+    pub message_id: String,
+    pub remote_folder_id: Option<i64>,
+    pub remote_uid: Option<u32>,
+    pub updated_at: String,
+}
+
+/// Input for [`upsert_draft`].
+#[derive(Debug, Clone)]
+pub struct DraftUpsert<'a> {
+    pub id: Option<i64>,
+    pub account_id: &'a str,
+    pub to_addrs: &'a [String],
+    pub cc_addrs: &'a [String],
+    pub bcc_addrs: &'a [String],
+    pub subject: &'a str,
+    pub body_text: &'a str,
+    pub reply_to_message_id: Option<i64>,
+    pub attachments: &'a [String],
+    /// Generated RFC 5322 Message-ID used when inserting a new draft (existing
+    /// rows keep their stored `message_id`).
+    pub message_id: &'a str,
+    pub remote_folder_id: Option<i64>,
+    pub remote_uid: Option<u32>,
+    pub updated_at: &'a str,
+}
+
+fn read_draft_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DraftRow> {
+    let to_json: String = r.get(2)?;
+    let cc_json: String = r.get(3)?;
+    let bcc_json: String = r.get(4)?;
+    let att_json: String = r.get(8)?;
+    let remote_uid: Option<i64> = r.get(11)?;
+    Ok(DraftRow {
+        id: r.get(0)?,
+        account_id: r.get(1)?,
+        to_addrs: serde_json::from_str(&to_json).unwrap_or_default(),
+        cc_addrs: serde_json::from_str(&cc_json).unwrap_or_default(),
+        bcc_addrs: serde_json::from_str(&bcc_json).unwrap_or_default(),
+        subject: r.get(5)?,
+        body_text: r.get(6)?,
+        reply_to_message_id: r.get(7)?,
+        attachments: serde_json::from_str(&att_json).unwrap_or_default(),
+        message_id: r.get(9)?,
+        remote_folder_id: r.get(10)?,
+        remote_uid: remote_uid.and_then(|u| u32::try_from(u).ok()),
+        updated_at: r.get(12)?,
+    })
+}
+
+const DRAFT_COLUMNS: &str = "id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, body_text, \
+                             reply_to_message_id, attachments, message_id, remote_folder_id, \
+                             remote_uid, updated_at";
+
+/// Insert or update a local compose draft, returning the stored row.
+pub fn upsert_draft(conn: &Connection, d: &DraftUpsert<'_>) -> Result<DraftRow> {
+    let to_json = serde_json::to_string(d.to_addrs).unwrap_or_else(|_| "[]".into());
+    let cc_json = serde_json::to_string(d.cc_addrs).unwrap_or_else(|_| "[]".into());
+    let bcc_json = serde_json::to_string(d.bcc_addrs).unwrap_or_else(|_| "[]".into());
+    let att_json = serde_json::to_string(d.attachments).unwrap_or_else(|_| "[]".into());
+
+    let id = if let Some(existing_id) = d.id {
+        let updated = conn
+            .execute(
+                "UPDATE drafts SET account_id = ?1, to_addrs = ?2, cc_addrs = ?3, bcc_addrs = ?4, \
+                 subject = ?5, body_text = ?6, reply_to_message_id = ?7, attachments = ?8, \
+                 remote_folder_id = COALESCE(?9, remote_folder_id), \
+                 remote_uid = COALESCE(?10, remote_uid), updated_at = ?11 WHERE id = ?12",
+                params![
+                    d.account_id,
+                    to_json,
+                    cc_json,
+                    bcc_json,
+                    d.subject,
+                    d.body_text,
+                    d.reply_to_message_id,
+                    att_json,
+                    d.remote_folder_id,
+                    d.remote_uid.map(i64::from),
+                    d.updated_at,
+                    existing_id,
+                ],
+            )
+            .context("updating draft")?;
+        if updated > 0 {
+            existing_id
+        } else {
+            conn.execute(
+                "INSERT INTO drafts (account_id, to_addrs, cc_addrs, bcc_addrs, subject, \
+                 body_text, reply_to_message_id, attachments, message_id, remote_folder_id, \
+                 remote_uid, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    d.account_id,
+                    to_json,
+                    cc_json,
+                    bcc_json,
+                    d.subject,
+                    d.body_text,
+                    d.reply_to_message_id,
+                    att_json,
+                    d.message_id,
+                    d.remote_folder_id,
+                    d.remote_uid.map(i64::from),
+                    d.updated_at,
+                ],
+            )
+            .context("inserting draft")?;
+            conn.last_insert_rowid()
+        }
+    } else {
+        conn.execute(
+            "INSERT INTO drafts (account_id, to_addrs, cc_addrs, bcc_addrs, subject, \
+             body_text, reply_to_message_id, attachments, message_id, remote_folder_id, \
+             remote_uid, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                d.account_id,
+                to_json,
+                cc_json,
+                bcc_json,
+                d.subject,
+                d.body_text,
+                d.reply_to_message_id,
+                att_json,
+                d.message_id,
+                d.remote_folder_id,
+                d.remote_uid.map(i64::from),
+                d.updated_at,
+            ],
+        )
+        .context("inserting draft")?;
+        conn.last_insert_rowid()
+    };
+
+    get_draft(conn, id)?.ok_or_else(|| anyhow::anyhow!("draft vanished after upsert"))
+}
+
+/// Read one draft by id.
+pub fn get_draft(conn: &Connection, id: i64) -> Result<Option<DraftRow>> {
+    conn.query_row(
+        &format!("SELECT {DRAFT_COLUMNS} FROM drafts WHERE id = ?1"),
+        params![id],
+        read_draft_row,
+    )
+    .optional()
+    .context("reading draft")
+}
+
+/// List all local drafts for an account, newest updated first.
+pub fn list_drafts(conn: &Connection, account_id: &str) -> Result<Vec<DraftRow>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {DRAFT_COLUMNS} FROM drafts WHERE account_id = ?1 \
+             ORDER BY updated_at DESC, id DESC"
+        ))
+        .context("preparing list_drafts")?;
+    let rows = stmt
+        .query_map(params![account_id], read_draft_row)
+        .context("querying drafts")?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .context("reading draft rows")
+}
+
+/// Record the IMAP `\Drafts` folder id and UID for a synced draft.
+pub fn set_draft_remote(
+    conn: &Connection,
+    id: i64,
+    remote_folder_id: i64,
+    remote_uid: Option<u32>,
+) -> Result<bool> {
+    let n = conn
+        .execute(
+            "UPDATE drafts SET remote_folder_id = ?1, remote_uid = ?2 WHERE id = ?3",
+            params![remote_folder_id, remote_uid.map(i64::from), id],
+        )
+        .context("updating draft remote location")?;
+    Ok(n > 0)
+}
+
+/// Delete a local draft, returning the deleted row (if it existed) so callers
+/// can clean up its remote IMAP UID.
+pub fn delete_draft(conn: &Connection, id: i64) -> Result<Option<DraftRow>> {
+    let row = get_draft(conn, id)?;
+    if row.is_some() {
+        conn.execute("DELETE FROM drafts WHERE id = ?1", params![id])
+            .context("deleting draft")?;
+    }
+    Ok(row)
+}
+
+/// Delete cached messages, folders, and drafts for an account (used on account removal).
 pub fn delete_account_data(conn: &Connection, account_id: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM drafts WHERE account_id = ?1",
+        params![account_id],
+    )
+    .context("deleting account drafts")?;
     conn.execute(
         "DELETE FROM messages WHERE folder_id IN \
          (SELECT id FROM folders WHERE account_id = ?1)",
@@ -2705,5 +2945,95 @@ INSERT INTO messages (folder_id, uid, date) VALUES (2, 2, '2026-07-11T00:00:00Z'
         assert!(!f1_after.history_complete);
         assert_eq!(f1_after.cached_count, 0);
         assert_eq!(min_uid(&conn, 1).expect("min_uid empty"), 0);
+    }
+
+    #[test]
+    fn drafts_crud_preserves_message_id_and_cleans_up_on_account_delete() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        init_schema(&conn).expect("initialize schema");
+
+        let to = vec!["alice@example.com".into()];
+        let atts = vec!["/tmp/a.pdf".into()];
+        let created = upsert_draft(
+            &conn,
+            &DraftUpsert {
+                id: None,
+                account_id: "a1",
+                to_addrs: &to,
+                cc_addrs: &[],
+                bcc_addrs: &[],
+                subject: "First draft",
+                body_text: "Hello",
+                reply_to_message_id: Some(7),
+                attachments: &atts,
+                message_id: "<d1@example.com>",
+                remote_folder_id: None,
+                remote_uid: None,
+                updated_at: "2026-11-29T10:00:00Z",
+            },
+        )
+        .expect("create draft");
+        assert_eq!(created.message_id, "<d1@example.com>");
+        assert_eq!(created.attachments, atts);
+
+        // Updating preserves the original `message_id`.
+        let updated = upsert_draft(
+            &conn,
+            &DraftUpsert {
+                id: Some(created.id),
+                account_id: "a1",
+                to_addrs: &to,
+                cc_addrs: &[],
+                bcc_addrs: &[],
+                subject: "Updated draft",
+                body_text: "Hello world",
+                reply_to_message_id: Some(7),
+                attachments: &[],
+                message_id: "<ignored-new@example.com>",
+                remote_folder_id: None,
+                remote_uid: None,
+                updated_at: "2026-11-29T10:05:00Z",
+            },
+        )
+        .expect("update draft");
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.message_id, "<d1@example.com>");
+        assert_eq!(updated.subject, "Updated draft");
+        assert!(updated.attachments.is_empty());
+
+        assert!(set_draft_remote(&conn, created.id, 9, Some(42)).expect("set remote"));
+        let listed = list_drafts(&conn, "a1").expect("list drafts");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].remote_folder_id, Some(9));
+        assert_eq!(listed[0].remote_uid, Some(42));
+
+        let deleted = delete_draft(&conn, created.id)
+            .expect("delete draft")
+            .expect("row existed");
+        assert_eq!(deleted.remote_uid, Some(42));
+        assert!(list_drafts(&conn, "a1").expect("empty").is_empty());
+
+        // Deleting account data wipes its drafts too.
+        let _d2 = upsert_draft(
+            &conn,
+            &DraftUpsert {
+                id: None,
+                account_id: "a1",
+                to_addrs: &[],
+                cc_addrs: &[],
+                bcc_addrs: &[],
+                subject: "Orphan check",
+                body_text: "",
+                reply_to_message_id: None,
+                attachments: &[],
+                message_id: "<d2@example.com>",
+                remote_folder_id: None,
+                remote_uid: None,
+                updated_at: "2026-11-29T10:06:00Z",
+            },
+        )
+        .expect("create d2");
+        delete_account_data(&conn, "a1").expect("delete account data");
+        assert!(list_drafts(&conn, "a1").expect("wiped").is_empty());
     }
 }

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::accounts::ImapTls;
 use crate::shipments::Carrier;
-use crate::store::{AttachmentRow, FolderRow, MessageRow, ShipmentRow};
+use crate::store::{AttachmentRow, DraftRow, FolderRow, MessageRow, ShipmentRow};
 
 /// A mail folder projection.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -197,4 +197,65 @@ pub struct SendMessageInput {
     pub reply_to_message_id: Option<i64>,
     #[serde(default)]
     pub attachments: Vec<String>,
+    #[serde(default)]
+    pub draft_id: Option<i64>,
+}
+
+/// A saved compose draft (local SQLite row, optionally synced to IMAP `\Drafts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Draft {
+    pub id: i64,
+    pub account_id: String,
+    pub to_addrs: Vec<String>,
+    pub cc_addrs: Vec<String>,
+    pub bcc_addrs: Vec<String>,
+    pub subject: String,
+    pub body_text: String,
+    pub reply_to_message_id: Option<i64>,
+    pub attachments: Vec<String>,
+    pub message_id: String,
+    pub remote_folder_id: Option<i64>,
+    pub remote_uid: Option<u32>,
+    pub updated_at: String,
+}
+
+impl From<DraftRow> for Draft {
+    fn from(r: DraftRow) -> Self {
+        Draft {
+            id: r.id,
+            account_id: r.account_id,
+            to_addrs: r.to_addrs,
+            cc_addrs: r.cc_addrs,
+            bcc_addrs: r.bcc_addrs,
+            subject: r.subject,
+            body_text: r.body_text,
+            reply_to_message_id: r.reply_to_message_id,
+            attachments: r.attachments,
+            message_id: r.message_id,
+            remote_folder_id: r.remote_folder_id,
+            remote_uid: r.remote_uid,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+/// Input for creating or updating a local compose draft.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveDraftInput {
+    pub id: Option<i64>,
+    pub account_id: String,
+    pub to_addrs: Vec<String>,
+    pub cc_addrs: Vec<String>,
+    pub bcc_addrs: Vec<String>,
+    pub subject: String,
+    pub body_text: String,
+    pub reply_to_message_id: Option<i64>,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub remote_folder_id: Option<i64>,
+    #[serde(default)]
+    pub remote_uid: Option<u32>,
 }

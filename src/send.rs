@@ -5,13 +5,14 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use lettre::address::Envelope;
 use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
 use crate::accounts::{self, Account, AccountKind};
 use crate::sync::imap::normalize_message_id;
-use crate::wire::SendMessageInput;
+use crate::wire::{Draft, SendMessageInput};
 
 /// Maximum total raw size across all attachments on one outgoing message (25 MiB).
 pub const MAX_ATTACHMENTS_BYTES: u64 = 25 * 1024 * 1024;
@@ -252,10 +253,98 @@ fn content_type_for_path(path: &Path) -> Result<ContentType> {
         .context("parsing attachment Content-Type")
 }
 
+/// Build raw RFC 5322 bytes for an IMAP `\Drafts` `APPEND`.
+///
+/// Unlike [`send`], a draft may have zero or partially typed recipients (invalid
+/// addresses are skipped rather than failing the save) and keeps its `Bcc`
+/// header so Bcc recipients survive resuming on another device. Uses the
+/// draft's stable `message_id` so IMAP sync can locate the appended UID.
+pub fn build_draft_rfc822(
+    account: &Account,
+    draft: &Draft,
+    reply: &ReplyHeaders,
+) -> Result<Vec<u8>> {
+    let from_address: lettre::Address = account
+        .email
+        .parse()
+        .context("parsing the sending account address")?;
+    let from_name = (!account.display_name.trim().is_empty()).then(|| account.display_name.clone());
+    let msg_id = normalize_message_id(&draft.message_id)
+        .unwrap_or_else(|| generate_message_id(&account.email));
+    // Supply a placeholder SMTP envelope so lettre accepts drafts with zero
+    // recipients; `Message::formatted()` writes only headers + body.
+    let placeholder_envelope =
+        Envelope::new(Some(from_address.clone()), vec![from_address.clone()])
+            .context("building draft envelope")?;
+
+    let mut builder = Message::builder()
+        .from(Mailbox::new(from_name, from_address))
+        .message_id(Some(msg_id))
+        .subject(draft.subject.clone())
+        .keep_bcc()
+        .envelope(placeholder_envelope);
+
+    for raw in &draft.to_addrs {
+        if let Ok(mb) = parse_recipient(raw) {
+            builder = builder.to(mb);
+        }
+    }
+    for raw in &draft.cc_addrs {
+        if let Ok(mb) = parse_recipient(raw) {
+            builder = builder.cc(mb);
+        }
+    }
+    for raw in &draft.bcc_addrs {
+        if let Ok(mb) = parse_recipient(raw) {
+            builder = builder.bcc(mb);
+        }
+    }
+
+    if let Some(parent_id) = reply.in_reply_to.as_deref().and_then(normalize_message_id) {
+        builder = builder.in_reply_to(parent_id);
+    }
+    if let Some(references) = build_references(&reply.references, reply.in_reply_to.as_deref()) {
+        builder = builder.references(references);
+    }
+
+    // Best-effort include existing regular attachment files under the size cap.
+    let existing_paths: Vec<String> = draft
+        .attachments
+        .iter()
+        .filter(|p| Path::new(p).is_file())
+        .cloned()
+        .collect();
+    let message = if !existing_paths.is_empty() {
+        match load_attachments(&existing_paths, MAX_ATTACHMENTS_BYTES) {
+            Ok(attachments) => {
+                let mut mixed =
+                    MultiPart::mixed().singlepart(SinglePart::plain(draft.body_text.clone()));
+                for (filename, content_type, bytes) in attachments {
+                    mixed = mixed.singlepart(Attachment::new(filename).body(bytes, content_type));
+                }
+                builder
+                    .multipart(mixed)
+                    .context("building multipart draft message")?
+            }
+            Err(_) => builder
+                .header(ContentType::TEXT_PLAIN)
+                .body(draft.body_text.clone())
+                .context("building plain draft message")?,
+        }
+    } else {
+        builder
+            .header(ContentType::TEXT_PLAIN)
+            .body(draft.body_text.clone())
+            .context("building plain draft message")?
+    };
+
+    Ok(message.formatted())
+}
+
 /// Generate a globally unique RFC 5322 Message-ID using the sender's domain
 /// (so we never leak the local machine's hostname and so SMTP + IMAP `Sent`
 /// copies carry the exact same `Message-ID`).
-fn generate_message_id(sender_email: &str) -> String {
+pub fn generate_message_id(sender_email: &str) -> String {
     let domain = sender_email
         .trim()
         .rsplit_once('@')
@@ -350,6 +439,7 @@ mod tests {
             body_text: "Plain body".into(),
             reply_to_message_id: None,
             attachments: Vec::new(),
+            draft_id: None,
         }
     }
 
@@ -516,5 +606,39 @@ mod tests {
         let err = build_message_with_limit(&account(), &over, &ReplyHeaders::default(), 1024)
             .expect_err("over limit should fail");
         assert!(err.to_string().contains("exceed"));
+    }
+
+    #[test]
+    fn builds_draft_rfc822_with_zero_recipients_and_preserves_bcc_and_message_id() {
+        let empty_rcpts = Draft {
+            id: 1,
+            account_id: "account".into(),
+            to_addrs: Vec::new(),
+            cc_addrs: Vec::new(),
+            bcc_addrs: Vec::new(),
+            subject: "Work in progress".into(),
+            body_text: "Half-written thought".into(),
+            reply_to_message_id: None,
+            attachments: Vec::new(),
+            message_id: "<draft-1@example.com>".into(),
+            remote_folder_id: None,
+            remote_uid: None,
+            updated_at: "2026-11-29T12:00:00Z".into(),
+        };
+        let raw = build_draft_rfc822(&account(), &empty_rcpts, &ReplyHeaders::default())
+            .expect("build zero-recipient draft");
+        let text = String::from_utf8(raw).expect("utf-8");
+        assert!(text.contains("Message-ID: <draft-1@example.com>"));
+        assert!(text.contains("Subject: Work in progress"));
+        assert!(text.ends_with("Half-written thought"));
+
+        let mut with_bcc = empty_rcpts;
+        with_bcc.to_addrs = vec!["partial-not-an-email".into(), "alice@example.com".into()];
+        with_bcc.bcc_addrs = vec!["secret@example.com".into()];
+        let raw_bcc = build_draft_rfc822(&account(), &with_bcc, &ReplyHeaders::default())
+            .expect("build draft with bcc");
+        let text_bcc = String::from_utf8(raw_bcc).expect("utf-8");
+        assert!(text_bcc.contains("To: alice@example.com"));
+        assert!(text_bcc.contains("Bcc: secret@example.com"));
     }
 }

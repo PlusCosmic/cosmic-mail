@@ -326,6 +326,71 @@ fn compose_toggles_cc_bcc_and_attaches_removes_and_caps_files() {
 }
 
 #[test]
+fn compose_autosaves_on_debounce_saves_on_close_resumes_and_discards() {
+    let mut rt = runtime(demo::state());
+
+    // Opening and closing an untouched compose creates no draft.
+    typed(&mut rt, "c");
+    assert!(matches!(rt.state.modal, Some(Modal::Compose(_))));
+    click(&mut rt, "compose-cancel");
+    assert!(rt.state.modal.is_none());
+    assert!(rt.state.drafts.values().all(Vec::is_empty));
+
+    // Typing in Compose triggers debounced auto-save after 1.5s.
+    typed(&mut rt, "c");
+    if let Some(Modal::Compose(f)) = &mut rt.state.modal {
+        f.to.replace_text("alex@example.com");
+        f.subject.replace_text("Draft subject");
+        f.body.replace_text("Working notes");
+    }
+    poll(&mut rt, 10.0);
+    poll(&mut rt, 11.0);
+    assert!(
+        rt.state.drafts.values().all(Vec::is_empty),
+        "should not save before debounce elapses"
+    );
+    poll(&mut rt, 12.0);
+    let saved_id = match &rt.state.modal {
+        Some(Modal::Compose(f)) => f.draft_id.expect("draft auto-saved after debounce"),
+        _ => panic!("compose closed unexpectedly"),
+    };
+    assert_eq!(rt.state.drafts.get("a1").map(Vec::len), Some(1));
+
+    // Closing saves any further edits and shows the draft in the Drafts folder.
+    if let Some(Modal::Compose(f)) = &mut rt.state.modal {
+        f.body.replace_text("Working notes — updated");
+    }
+    click(&mut rt, "compose-cancel");
+    assert!(rt.state.modal.is_none());
+    let draft = rt.state.drafts["a1"]
+        .iter()
+        .find(|d| d.id == saved_id)
+        .expect("saved draft exists");
+    assert_eq!(draft.body_text, "Working notes — updated");
+
+    // Navigate to account a1's Drafts folder (id 3 in demo state): draft is listed and selected.
+    click(&mut rt, "rail-account-a1");
+    click(&mut rt, "folder-3");
+    assert!(rt.find(&format!("draft-{saved_id}")).is_some());
+    assert_eq!(rt.state.selected_draft, Some(saved_id));
+    assert!(rt.find("draft-continue").is_some());
+
+    // Pressing `e` resumes the draft in Compose; clicking Discard deletes it.
+    typed(&mut rt, "e");
+    match &rt.state.modal {
+        Some(Modal::Compose(f)) => {
+            assert_eq!(f.draft_id, Some(saved_id));
+            assert_eq!(f.subject.text, "Draft subject");
+            assert_eq!(f.body.text, "Working notes — updated");
+        }
+        _ => panic!("draft did not reopen in compose"),
+    }
+    click(&mut rt, "compose-discard");
+    assert!(rt.state.modal.is_none());
+    assert!(rt.state.drafts["a1"].is_empty());
+}
+
+#[test]
 fn flag_and_read_toggle_optimistically() {
     let mut rt = runtime(demo::state());
     typed(&mut rt, "f");

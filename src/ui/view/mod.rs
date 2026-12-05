@@ -637,6 +637,10 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.open_compose();
             true
         }
+        "e" => {
+            s.continue_editing_selected();
+            true
+        }
         "r" => {
             s.open_reply(false);
             true
@@ -648,7 +652,9 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         "d" => {
-            if let Some(id) = s.selected_message {
+            if let Some(id) = s.selected_draft {
+                s.discard_draft(id);
+            } else if let Some(id) = s.selected_message {
                 s.delete_message(id);
             }
             true

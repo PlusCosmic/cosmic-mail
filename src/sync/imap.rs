@@ -1171,6 +1171,27 @@ pub async fn append_message(
     Ok(())
 }
 
+/// Find the highest UID in the currently selected mailbox whose `Message-ID`
+/// header matches `message_id` (used after IMAP `APPEND` to track a synced draft
+/// UID without requiring `UIDPLUS`/`APPENDUID`).
+pub async fn find_uid_by_message_id(
+    session: &mut ImapSession,
+    message_id: &str,
+) -> Result<Option<u32>> {
+    let Some(norm) = normalize_message_id(message_id) else {
+        return Ok(None);
+    };
+    if norm.contains(['"', '\\']) {
+        return Ok(None);
+    }
+    let query = format!("HEADER Message-ID \"{norm}\"");
+    let uids = session
+        .uid_search(&query)
+        .await
+        .context("issuing UID SEARCH for Message-ID")?;
+    Ok(uids.into_iter().max())
+}
+
 /// Permanently delete a message by UID from the currently-selected mailbox.
 ///
 /// Sets `\Deleted` then expunges, preferring `UID EXPUNGE` when `UIDPLUS` is
@@ -1550,10 +1571,10 @@ fn is_tag_start(chars: &[char], idx: usize) -> bool {
 mod tests {
     use super::{
         append_message, body_structure_has_real_attachment, compress_uid_set, decode_mime_words,
-        deglue, fetch_flags, fetch_older_envelopes, parse_body, recent_sequence_set,
-        replace_ascii_case_insensitive, select_older_uid_batch, snippet_for_body,
-        snippet_from_text, tls_client_with_config, unquote_display_name, ClientConfig, ImapTls,
-        RootCertStore, BODY_FETCH_QUERY, SNIPPET_MAX_CHARS,
+        deglue, fetch_flags, fetch_older_envelopes, find_uid_by_message_id, parse_body,
+        recent_sequence_set, replace_ascii_case_insensitive, select_older_uid_batch,
+        snippet_for_body, snippet_from_text, tls_client_with_config, unquote_display_name,
+        ClientConfig, ImapTls, RootCertStore, BODY_FETCH_QUERY, SNIPPET_MAX_CHARS,
     };
     use async_imap::imap_proto::{
         BodyContentCommon, BodyContentSinglePart, BodyStructure, ContentDisposition,
@@ -2894,6 +2915,80 @@ mod tests {
         append_message(&mut session, "Sent Messages", Some("(\\Seen)"), payload)
             .await
             .expect("append");
+
+        session.logout().await.expect("logout");
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn find_uid_by_message_id_returns_highest_matching_uid_and_rejects_unsafe_input() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let (client_cfg, acceptor) = test_tls_pair();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let mut tls = BufReader::new(acceptor.accept(tcp).await.expect("tls accept"));
+
+            tls.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")
+                .await
+                .expect("greeting");
+            tls.flush().await.expect("flush");
+
+            let mut line = String::new();
+            tls.read_line(&mut line).await.expect("login");
+            let tag = line.trim().split(' ').next().expect("tag");
+            tls.write_all(format!("{tag} OK logged in\r\n").as_bytes())
+                .await
+                .expect("ok login");
+            tls.flush().await.expect("flush");
+
+            line.clear();
+            tls.read_line(&mut line).await.expect("search");
+            let mut parts = line.trim().splitn(2, ' ');
+            let tag = parts.next().expect("tag");
+            assert_eq!(
+                parts.next(),
+                Some("UID SEARCH HEADER Message-ID \"<draft-99@example.com>\"")
+            );
+            tls.write_all(format!("* SEARCH 12 45\r\n{tag} OK search done\r\n").as_bytes())
+                .await
+                .expect("search resp");
+            tls.flush().await.expect("flush");
+
+            line.clear();
+            tls.read_line(&mut line).await.expect("logout");
+            let tag = line.trim().split(' ').next().expect("tag");
+            tls.write_all(format!("* BYE bye\r\n{tag} OK logout\r\n").as_bytes())
+                .await
+                .expect("ok logout");
+            tls.flush().await.expect("flush");
+        });
+
+        let client = tls_client_with_config("localhost", port, ImapTls::Implicit, client_cfg)
+            .await
+            .expect("client");
+        let mut session = client
+            .login("alice", "secret")
+            .await
+            .map_err(|(e, _)| e)
+            .expect("login");
+
+        // Unsafe message-id with quotes is rejected locally without hitting the server.
+        assert_eq!(
+            find_uid_by_message_id(&mut session, "<bad\"id@example.com>")
+                .await
+                .expect("unsafe returns None"),
+            None
+        );
+
+        let uid = find_uid_by_message_id(&mut session, "<draft-99@example.com>")
+            .await
+            .expect("find uid");
+        assert_eq!(uid, Some(45));
 
         session.logout().await.expect("logout");
         server.await.expect("server task");

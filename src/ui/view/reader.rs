@@ -10,11 +10,14 @@ use super::{
     btn, display, eyebrow, font, glyph, icon_button, icons, label, Kind, BODY, RADIUS, RADIUS_LG,
     SMALL,
 };
-use crate::ui::format::{carrier_label, folder_title, format_bytes, full_date, initials};
+use crate::ui::format::{
+    carrier_label, folder_title, format_bytes, full_date, initials, relative_date,
+};
 use crate::ui::html::{Line, Style};
 use crate::ui::mail_doc::{Item as MailItem, MailLayout};
 use crate::ui::theme::Palette;
 use crate::ui::{BodyImage, Ui};
+use crate::wire::Draft;
 
 /// The widest a line of body text runs, for reading.
 const MEASURE: f32 = 680.0;
@@ -24,6 +27,177 @@ const MEASURE: f32 = 680.0;
 /// other clients, and fluid ones spread out.
 const COLUMN: f32 = 960.0;
 
+/// Reader preview for a selected local [`Draft`], with Continue editing + Discard actions.
+fn draft_reader(s: &Ui, pane: El, draft: &Draft, p: &Palette) -> El {
+    let id = draft.id;
+    let when = relative_date(&draft.updated_at);
+    let sync_note = if draft.remote_uid.is_some() {
+        "Synced to Drafts"
+    } else {
+        "Local only"
+    };
+    let banner = row()
+        .key("draft-banner")
+        .w_full()
+        .px(24.0)
+        .py(10.0)
+        .gap(8.0)
+        .center_y()
+        .fill(p.panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .child(
+            label(
+                format!("Draft · Saved {when} · {sync_note}"),
+                font(12.0, 500.0),
+                p.muted,
+            )
+            .grow(1.0)
+            .min_w(0.0),
+        )
+        .child(btn(
+            "draft-discard",
+            "Discard",
+            Some(&icons::TRASH),
+            Some("d"),
+            Kind::Ghost,
+            true,
+            p,
+            move |s, _| s.discard_draft(id),
+        ))
+        .child(btn(
+            "draft-continue",
+            "Continue editing",
+            Some(&icons::PEN),
+            Some("e"),
+            Kind::Primary,
+            true,
+            p,
+            move |s, _| s.open_draft(id),
+        ));
+
+    let sender = s
+        .accounts
+        .iter()
+        .find(|a| a.id == draft.account_id)
+        .map(|acc| {
+            if acc.display_name.is_empty() {
+                acc.email.clone()
+            } else {
+                format!("{} <{}>", acc.display_name, acc.email)
+            }
+        })
+        .unwrap_or_else(|| account_tag(s, &draft.account_id));
+
+    let subject = if draft.subject.trim().is_empty() {
+        "(no subject)".to_string()
+    } else {
+        draft.subject.clone()
+    };
+
+    let meta_row = |k: &str, v: String| {
+        row()
+            .gap(8.0)
+            .child(label(format!("{k}:"), SMALL, p.muted))
+            .child(label(v, SMALL, p.fg).truncate().grow(1.0).min_w(0.0))
+    };
+
+    let mut meta = col()
+        .w_full()
+        .gap(4.0)
+        .pb(14.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .child(meta_row("From", sender))
+        .child(meta_row(
+            "To",
+            if draft.to_addrs.is_empty() {
+                "(no recipients)".to_string()
+            } else {
+                draft.to_addrs.join(", ")
+            },
+        ));
+    if !draft.cc_addrs.is_empty() {
+        meta = meta.child(meta_row("Cc", draft.cc_addrs.join(", ")));
+    }
+    if !draft.bcc_addrs.is_empty() {
+        meta = meta.child(meta_row("Bcc", draft.bcc_addrs.join(", ")));
+    }
+
+    let mut content = col()
+        .w_full()
+        .max_w(MEASURE)
+        .gap(14.0)
+        .child(
+            text(subject)
+                .key("reader-subject")
+                .font(display(26.0).lh(31.0))
+                .color(p.fg)
+                .wrap(),
+        )
+        .child(meta);
+
+    if !draft.attachments.is_empty() {
+        let mut chips = row().w_full().gap(8.0).flex_wrap();
+        for raw_path in &draft.attachments {
+            let path = std::path::Path::new(raw_path);
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| raw_path.clone());
+            let size = std::fs::metadata(path)
+                .map(|m| format_bytes(m.len() as f64))
+                .ok();
+            let mut chip = row()
+                .h(28.0)
+                .px(9.0)
+                .gap(6.0)
+                .center_y()
+                .radius(RADIUS)
+                .fill(p.panel)
+                .border(1.0, p.border)
+                .child(glyph(&icons::CLIP, 12.0, p.muted))
+                .child(label(name, font(12.0, 500.0), p.fg));
+            if let Some(sz) = size {
+                chip = chip.child(label(sz, SMALL, p.muted));
+            }
+            chips = chips.child(chip);
+        }
+        content = content.child(chips);
+    }
+
+    let body_text = if draft.body_text.trim().is_empty() {
+        "(empty draft)".to_string()
+    } else {
+        draft.body_text.clone()
+    };
+    content = content.child(
+        text(body_text)
+            .font(BODY.lh(13.5 * 1.6))
+            .color(if draft.body_text.trim().is_empty() {
+                p.muted
+            } else {
+                p.fg
+            })
+            .wrap()
+            .w_full(),
+    );
+
+    let scroll = col()
+        .key("reader-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(28.0)
+        .py(22.0)
+        .child(content)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    pane.child(banner).child(scroll)
+}
+
 /// The reader pane (its width is set by the caller).
 /// `width` is the pane's (the mail body lays out to fit it).
 pub fn reader(s: &Ui, p: &Palette, width: f32) -> El {
@@ -32,6 +206,9 @@ pub fn reader(s: &Ui, p: &Palette, width: f32) -> El {
         .role("region")
         .label("Message")
         .fill(rune_theme_foundation::mix(p.panel, 0.45, p.bg));
+    if let Some(draft) = s.selected_draft().cloned() {
+        return draft_reader(s, pane, &draft, p);
+    }
     let Some(msg) = s.selected_message().cloned() else {
         return pane.child(
             col()
@@ -47,109 +224,151 @@ pub fn reader(s: &Ui, p: &Palette, width: f32) -> El {
     let id = msg.id;
     let body = s.body.as_ref().filter(|b| b.id == id);
     let loaded = body.is_some();
+    let is_remote_draft = s.folder(msg.folder_id).is_some_and(|f| f.role == "drafts");
 
-    let actions = row()
-        .key("reader-actions")
-        .w_full()
-        .px(24.0)
-        .py(9.0)
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .child(btn(
-            "act-reply",
-            "Reply",
-            Some(&icons::REPLY),
-            Some("r"),
-            Kind::Secondary,
-            loaded,
-            p,
-            |s, _| s.open_reply(false),
-        ))
-        .child(btn(
-            "act-reply-all",
-            "Reply all",
-            Some(&icons::REPLY_ALL),
-            None,
-            Kind::Secondary,
-            loaded,
-            p,
-            |s, _| s.open_reply(true),
-        ))
-        .child(
-            btn(
-                "act-forward",
-                "Forward",
-                Some(&icons::FORWARD),
-                None,
+    let actions = if is_remote_draft {
+        row()
+            .key("reader-actions")
+            .w_full()
+            .px(24.0)
+            .py(9.0)
+            .gap(8.0)
+            .center_y()
+            .fill(p.panel)
+            .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+            .child(
+                label(
+                    "Remote draft · synced from server",
+                    font(12.0, 500.0),
+                    p.muted,
+                )
+                .grow(1.0)
+                .min_w(0.0),
+            )
+            .child(btn(
+                "draft-discard",
+                "Discard",
+                Some(&icons::TRASH),
+                Some("d"),
                 Kind::Ghost,
-                false,
+                true,
                 p,
-                |_, _| {},
-            )
-            .help("Coming soon"),
-        )
-        .child(el().grow(1.0))
-        .child(icon_button(
-            "act-read",
-            if msg.seen {
-                "Mark unread (u)"
-            } else {
-                "Mark read (u)"
-            },
-            if msg.seen {
-                &icons::MAIL
-            } else {
-                &icons::MAIL_OPEN
-            },
-            p.muted,
-            p,
-            move |s, _| s.toggle_read(id),
-        ))
-        .child(
-            icon_button(
-                "act-flag",
-                if msg.flagged {
-                    "Unflag (f)"
-                } else {
-                    "Flag (f)"
-                },
-                if msg.flagged {
-                    &icons::STAR
-                } else {
-                    &icons::FLAG
-                },
-                if msg.flagged { p.warn } else { p.muted },
+                move |s, _| s.delete_message(id),
+            ))
+            .child(btn(
+                "draft-continue",
+                "Continue editing",
+                Some(&icons::PEN),
+                Some("e"),
+                Kind::Primary,
+                true,
                 p,
-                move |s, _| s.toggle_flagged(id),
+                |s, _| s.continue_editing_selected(),
+            ))
+    } else {
+        row()
+            .key("reader-actions")
+            .w_full()
+            .px(24.0)
+            .py(9.0)
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+            .child(btn(
+                "act-reply",
+                "Reply",
+                Some(&icons::REPLY),
+                Some("r"),
+                Kind::Secondary,
+                loaded,
+                p,
+                |s, _| s.open_reply(false),
+            ))
+            .child(btn(
+                "act-reply-all",
+                "Reply all",
+                Some(&icons::REPLY_ALL),
+                None,
+                Kind::Secondary,
+                loaded,
+                p,
+                |s, _| s.open_reply(true),
+            ))
+            .child(
+                btn(
+                    "act-forward",
+                    "Forward",
+                    Some(&icons::FORWARD),
+                    None,
+                    Kind::Ghost,
+                    false,
+                    p,
+                    |_, _| {},
+                )
+                .help("Coming soon"),
             )
-            .checked(msg.flagged),
-        )
-        .child(icon_button(
-            "act-move",
-            "Move (m)",
-            &icons::MOVE,
-            p.muted,
-            p,
-            |s, _| s.open_move_picker(),
-        ))
-        .child(icon_button(
-            "act-archive",
-            "Archive (a)",
-            &icons::ARCHIVE,
-            p.muted,
-            p,
-            move |s, _| s.archive_message(id),
-        ))
-        .child(icon_button(
-            "act-delete",
-            "Delete (d)",
-            &icons::TRASH,
-            p.muted,
-            p,
-            move |s, _| s.delete_message(id),
-        ));
+            .child(el().grow(1.0))
+            .child(icon_button(
+                "act-read",
+                if msg.seen {
+                    "Mark unread (u)"
+                } else {
+                    "Mark read (u)"
+                },
+                if msg.seen {
+                    &icons::MAIL
+                } else {
+                    &icons::MAIL_OPEN
+                },
+                p.muted,
+                p,
+                move |s, _| s.toggle_read(id),
+            ))
+            .child(
+                icon_button(
+                    "act-flag",
+                    if msg.flagged {
+                        "Unflag (f)"
+                    } else {
+                        "Flag (f)"
+                    },
+                    if msg.flagged {
+                        &icons::STAR
+                    } else {
+                        &icons::FLAG
+                    },
+                    if msg.flagged { p.warn } else { p.muted },
+                    p,
+                    move |s, _| s.toggle_flagged(id),
+                )
+                .checked(msg.flagged),
+            )
+            .child(icon_button(
+                "act-move",
+                "Move (m)",
+                &icons::MOVE,
+                p.muted,
+                p,
+                |s, _| s.open_move_picker(),
+            ))
+            .child(icon_button(
+                "act-archive",
+                "Archive (a)",
+                &icons::ARCHIVE,
+                p.muted,
+                p,
+                move |s, _| s.archive_message(id),
+            ))
+            .child(icon_button(
+                "act-delete",
+                "Delete (d)",
+                &icons::TRASH,
+                p.muted,
+                p,
+                move |s, _| s.delete_message(id),
+            ))
+    };
 
     // Where the message lives, over its subject.
     let folder = s

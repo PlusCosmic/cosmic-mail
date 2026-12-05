@@ -9,7 +9,7 @@ use crate::sync::SyncState;
 use crate::ui::format::{format_count, relative_date};
 use crate::ui::theme::Palette;
 use crate::ui::{Filter, Ui};
-use crate::wire::MessageSummary;
+use crate::wire::{Draft, MessageSummary};
 
 /// A filter chip (`ui-chip`): the accent tint when on, with its count.
 fn chip(
@@ -50,7 +50,10 @@ fn chip(
 
 /// The list pane (its width is set by the caller).
 pub fn list_pane(s: &Ui, p: &Palette) -> El {
+    let visible_drafts = s.visible_drafts();
     let visible = s.visible_messages();
+    let in_drafts = s.is_drafts_folder();
+    let total_shown = visible_drafts.len() + visible.len();
     let loaded = s
         .messages
         .iter()
@@ -58,6 +61,7 @@ pub fn list_pane(s: &Ui, p: &Palette) -> El {
     let (all, unread, flagged) = loaded.fold((0, 0, 0), |(a, u, f), m| {
         (a + 1, u + usize::from(!m.seen), f + usize::from(m.flagged))
     });
+    let all = all + if in_drafts { visible_drafts.len() } else { 0 };
     let head = row()
         .key("list-head")
         .w_full()
@@ -95,7 +99,7 @@ pub fn list_pane(s: &Ui, p: &Palette) -> El {
             label(
                 format!(
                     "{}{} shown",
-                    visible.len(),
+                    total_shown,
                     if s.can_load_more() { "+" } else { "" }
                 ),
                 SMALL,
@@ -125,15 +129,22 @@ pub fn list_pane(s: &Ui, p: &Palette) -> El {
     let mut rows = col().key("rows").role("listbox").label("Messages").w_full();
     if !s.unified && s.selected_folder.is_none() {
         rows = rows.child(empty("Select a folder"));
-    } else if visible.is_empty() && (s.loading_messages || syncing) {
+    } else if total_shown == 0 && (s.loading_messages || syncing) {
         rows = rows.child(empty("Syncing messages…"));
-    } else if visible.is_empty() {
-        rows = rows.child(empty(if s.messages.is_empty() {
+    } else if total_shown == 0 {
+        rows = rows.child(empty(if in_drafts && s.messages.is_empty() {
+            "No drafts"
+        } else if s.messages.is_empty() {
             "No messages"
         } else {
             "No messages match the filter"
         }));
     } else {
+        for d in &visible_drafts {
+            let selected = s.selected_draft == Some(d.id);
+            let when = relative_date(&d.updated_at);
+            rows = rows.child(draft_row(d, selected, &when, p));
+        }
         for m in &visible {
             let selected = s.selected_message == Some(m.id);
             let account = if s.unified {
@@ -207,6 +218,85 @@ pub fn list_pane(s: &Ui, p: &Palette) -> El {
                 .child(rows),
             p,
         ))
+}
+
+/// One local draft row in the Drafts folder list.
+fn draft_row(d: &Draft, selected: bool, when: &str, p: &Palette) -> El {
+    let id = d.id;
+    let recipients = if d.to_addrs.is_empty() {
+        "(no recipients)".to_string()
+    } else {
+        d.to_addrs.join(", ")
+    };
+    let subject = if d.subject.trim().is_empty() {
+        "(no subject)".to_string()
+    } else {
+        d.subject.clone()
+    };
+    let snippet: String = d
+        .body_text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(140)
+        .collect();
+
+    let badge = row()
+        .px(5.0)
+        .h(17.0)
+        .center()
+        .radius(RADIUS)
+        .border(1.0, p.accent_dim)
+        .fill(p.accent_soft)
+        .child(label("DRAFT", font(9.5, 650.0), p.accent));
+
+    let mut top = row().w_full().gap(6.0).center_y().child(badge).child(
+        label(
+            recipients,
+            font(12.5, 600.0),
+            if d.to_addrs.is_empty() { p.muted } else { p.fg },
+        )
+        .truncate()
+        .grow(1.0)
+        .min_w(0.0),
+    );
+    if !d.attachments.is_empty() {
+        top = top.child(glyph(&icons::CLIP, 12.0, p.muted));
+    }
+    top = top.child(label(when.to_string(), SMALL, p.muted));
+
+    let mut body = col()
+        .w_full()
+        .gap(3.0)
+        .child(top)
+        .child(label(subject, font(12.5, 500.0), p.fg).truncate().w_full());
+    if !snippet.is_empty() {
+        body = body.child(label(snippet, SMALL, p.muted).truncate().w_full());
+    }
+
+    row()
+        .key(format!("draft-{id}"))
+        .role("option")
+        .checked(selected)
+        .w_full()
+        .px(16.0)
+        .py(11.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
+        .fill(if selected {
+            p.accent_soft
+        } else {
+            p.bg.alpha(0.0)
+        })
+        .hover(if selected {
+            p.accent_soft
+        } else {
+            p.fg.alpha(0.04)
+        })
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut Ui| s.select_draft(id))
+        .child(body)
 }
 
 /// One message row: unread dot; sender, account label and date; subject; snippet. In the

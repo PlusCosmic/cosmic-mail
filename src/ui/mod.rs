@@ -37,7 +37,7 @@ use crate::events::AppEvent;
 use crate::settings::Settings;
 use crate::sync::SyncState;
 use crate::update::UpdateInfo;
-use crate::wire::{Folder, MessageBody, MessageSummary, Shipment};
+use crate::wire::{Draft, Folder, MessageBody, MessageSummary, Shipment};
 
 use self::compose::ComposeSeed;
 pub use self::images::{short_hash, BodyImage};
@@ -265,6 +265,21 @@ pub enum ComposeFocus {
     Body,
 }
 
+/// Debounce window (seconds) before dirty compose edits auto-save locally.
+pub(crate) const DRAFT_AUTOSAVE_DEBOUNCE_SECS: f64 = 1.5;
+
+/// Comparable snapshot of compose fields used for dirty detection & auto-save debouncing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeSnapshot {
+    pub account_id: String,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub body: String,
+    pub attachments: Vec<std::path::PathBuf>,
+}
+
 /// The compose dialog.
 pub struct ComposeForm {
     pub seed: ComposeSeed,
@@ -277,6 +292,19 @@ pub struct ComposeForm {
     pub show_cc: bool,
     pub show_bcc: bool,
     pub attachments: Vec<ComposeAttachment>,
+    /// Local SQLite `drafts.id` once saved (or resumed from Drafts).
+    pub draft_id: Option<i64>,
+    /// Remote IMAP Drafts folder/UID when synced or resumed from a remote draft.
+    pub remote_folder_id: Option<i64>,
+    pub remote_uid: Option<u32>,
+    /// Snapshot at open time (so closing an untouched compose/reply creates no draft).
+    pub initial_snapshot: ComposeSnapshot,
+    /// Snapshot of the last local SQLite save.
+    pub last_saved_snapshot: ComposeSnapshot,
+    /// Snapshot at the last observed keystroke (resets the debounce timer while typing).
+    pub last_seen_snapshot: ComposeSnapshot,
+    /// App-clock timestamp when the next local auto-save should fire.
+    pub autosave_at: Option<f64>,
     pub busy: bool,
     pub error: Option<String>,
 }
@@ -293,20 +321,117 @@ impl ComposeForm {
         } else {
             to.focused = true;
         }
+        let cc = TextEdit::new(seed.cc_addrs.join(", "));
+        let bcc = TextEdit::new("");
+        let subject = TextEdit::new(seed.subject.clone());
+        let initial = ComposeSnapshot {
+            account_id: seed.account_id.clone(),
+            to: to.text.clone(),
+            cc: cc.text.clone(),
+            bcc: bcc.text.clone(),
+            subject: subject.text.clone(),
+            body: body.text.clone(),
+            attachments: Vec::new(),
+        };
         ComposeForm {
             account_id: seed.account_id.clone(),
-            cc: TextEdit::new(seed.cc_addrs.join(", ")),
-            bcc: TextEdit::new(""),
-            subject: TextEdit::new(seed.subject.clone()),
+            cc,
+            bcc,
+            subject,
             to,
             body,
             seed,
             show_cc,
             show_bcc: false,
             attachments: Vec::new(),
+            draft_id: None,
+            remote_folder_id: None,
+            remote_uid: None,
+            last_saved_snapshot: initial.clone(),
+            last_seen_snapshot: initial.clone(),
+            initial_snapshot: initial,
+            autosave_at: None,
             busy: false,
             error: None,
         }
+    }
+
+    /// Re-open a persisted local [`Draft`] in Compose.
+    pub fn from_draft(draft: &Draft) -> Self {
+        let seed = ComposeSeed {
+            account_id: draft.account_id.clone(),
+            to_addrs: draft.to_addrs.clone(),
+            cc_addrs: draft.cc_addrs.clone(),
+            subject: draft.subject.clone(),
+            body_text: draft.body_text.clone(),
+            reply_to_message_id: draft.reply_to_message_id,
+        };
+        let mut form = Self::new(seed);
+        form.bcc = TextEdit::new(draft.bcc_addrs.join(", "));
+        form.show_bcc = !draft.bcc_addrs.is_empty();
+        form.draft_id = Some(draft.id);
+        form.remote_folder_id = draft.remote_folder_id;
+        form.remote_uid = draft.remote_uid;
+        form.attachments = draft
+            .attachments
+            .iter()
+            .map(|p| {
+                let path = std::path::PathBuf::from(p);
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| p.clone());
+                let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                ComposeAttachment {
+                    path,
+                    name,
+                    size_bytes,
+                }
+            })
+            .collect();
+        let snap = form.snapshot();
+        form.initial_snapshot = snap.clone();
+        form.last_saved_snapshot = snap.clone();
+        form.last_seen_snapshot = snap;
+        // Put focus straight in the body when recipients already exist.
+        if !form.to.text.trim().is_empty() {
+            form.focus_field(ComposeFocus::Body);
+        }
+        form
+    }
+
+    pub fn snapshot(&self) -> ComposeSnapshot {
+        ComposeSnapshot {
+            account_id: self.account_id.clone(),
+            to: self.to.text.clone(),
+            cc: self.cc.text.clone(),
+            bcc: self.bcc.text.clone(),
+            subject: self.subject.text.clone(),
+            body: self.body.text.clone(),
+            attachments: self.attachments.iter().map(|a| a.path.clone()).collect(),
+        }
+    }
+
+    /// True when every user-editable field is empty and no files are attached.
+    pub fn is_empty(&self) -> bool {
+        self.to.text.trim().is_empty()
+            && self.cc.text.trim().is_empty()
+            && self.bcc.text.trim().is_empty()
+            && self.subject.text.trim().is_empty()
+            && self.body.text.trim().is_empty()
+            && self.attachments.is_empty()
+    }
+
+    /// True when the form differs from its initial untouched state (or already backs a draft).
+    pub fn has_user_edits(&self) -> bool {
+        self.draft_id.is_some() || self.snapshot() != self.initial_snapshot
+    }
+
+    /// True when the form has unsaved edits compared to the last local save.
+    pub fn is_dirty(&self) -> bool {
+        self.snapshot() != self.last_saved_snapshot
     }
 
     pub fn total_attachment_bytes(&self) -> u64 {
@@ -440,6 +565,8 @@ pub struct Ui {
 
     pub accounts: Vec<AccountPublic>,
     pub folders: HashMap<String, Vec<Folder>>,
+    /// Local compose drafts per account, newest updated first.
+    pub drafts: HashMap<String, Vec<Draft>>,
     pub sync_states: HashMap<String, SyncState>,
     /// Accounts whose Gmail credentials are dead — Reconnect (not retry) fixes them.
     pub reauth_required: HashSet<String>,
@@ -464,6 +591,8 @@ pub struct Ui {
     pub(crate) folders_gen: HashMap<String, u64>,
 
     pub selected_message: Option<i64>,
+    /// Selected local draft when viewing an account's `Drafts` folder.
+    pub selected_draft: Option<i64>,
     /// Messages removed optimistically (`id -> account_id`) whose server move
     /// hasn't answered yet; a refetch issued before the move must not bring them back.
     pub(crate) pending_removals: HashMap<i64, String>,
@@ -540,6 +669,7 @@ impl Ui {
             appearance: Appearance::default(),
             accounts: Vec::new(),
             folders: HashMap::new(),
+            drafts: HashMap::new(),
             sync_states: HashMap::new(),
             reauth_required: HashSet::new(),
             loading_accounts: true,
@@ -555,6 +685,7 @@ impl Ui {
             view_gen: 0,
             folders_gen: HashMap::new(),
             selected_message: None,
+            selected_draft: None,
             pending_removals: HashMap::new(),
             pending_seen: HashMap::new(),
             pending_flagged: HashMap::new(),
@@ -727,6 +858,37 @@ impl Ui {
                 self.run_discovery();
                 changed = true;
             }
+        }
+
+        // Compose: debounced local auto-save while editing.
+        let mut trigger_autosave = false;
+        if let Some(Modal::Compose(form)) = &mut self.modal {
+            if !form.busy {
+                let current = form.snapshot();
+                if current != form.last_seen_snapshot {
+                    form.last_seen_snapshot = current.clone();
+                    if current != form.last_saved_snapshot
+                        && current != form.initial_snapshot
+                        && !form.is_empty()
+                    {
+                        form.autosave_at = Some(now + DRAFT_AUTOSAVE_DEBOUNCE_SECS);
+                    } else if current == form.last_saved_snapshot {
+                        form.autosave_at = None;
+                    }
+                }
+                if let Some(at) = form.autosave_at {
+                    if now >= at {
+                        form.autosave_at = None;
+                        trigger_autosave = true;
+                    } else {
+                        tx.wake_after(std::time::Duration::from_secs_f64(at - now));
+                    }
+                }
+            }
+        }
+        if trigger_autosave {
+            self.save_compose_draft_local();
+            changed = true;
         }
 
         // Images decode on worker threads: redraw when one lands.

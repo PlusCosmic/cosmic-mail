@@ -229,8 +229,23 @@ fn mini_toggle(
 fn compose(s: &Ui, f: &ComposeForm, p: &Palette) -> El {
     let enabled = !f.busy;
     let is_reply = f.seed.reply_to_message_id.is_some();
-    let title = if is_reply { "Reply" } else { "New message" };
-    let subtitle = if is_reply {
+    let has_draft_state = f.draft_id.is_some() || (f.has_user_edits() && !f.is_empty());
+    let title = if f.draft_id.is_some() && !is_reply {
+        "Draft"
+    } else if is_reply {
+        "Reply"
+    } else {
+        "New message"
+    };
+    let subtitle = if f.draft_id.is_some() && !f.is_dirty() {
+        if f.remote_uid.is_some() {
+            "Saved · synced to Drafts".to_string()
+        } else {
+            "Saved locally · syncs on close".to_string()
+        }
+    } else if f.has_user_edits() && !f.is_empty() && f.is_dirty() {
+        "Saving draft…".to_string()
+    } else if is_reply {
         f.seed
             .to_addrs
             .first()
@@ -239,6 +254,7 @@ fn compose(s: &Ui, f: &ComposeForm, p: &Palette) -> El {
     } else {
         "Plain text · SMTP".to_string()
     };
+    let saved_dot = f.draft_id.is_some() && !f.is_dirty();
 
     // Compact single-row title bar.
     let close = if enabled {
@@ -253,6 +269,17 @@ fn compose(s: &Ui, f: &ComposeForm, p: &Palette) -> El {
     } else {
         row().size(28.0, 28.0)
     };
+    let mut head_left =
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .child(label(title, font(13.5, 600.0), p.fg));
+    if saved_dot {
+        head_left = head_left.child(row().size(6.0, 6.0).radius(3.0).fill(p.accent));
+    }
+    head_left = head_left.child(label(subtitle, SMALL, p.muted));
     let head = row()
         .key("dialog-head")
         .w_full()
@@ -263,15 +290,7 @@ fn compose(s: &Ui, f: &ComposeForm, p: &Palette) -> El {
         .center_y()
         .fill(p.panel)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(label(title, font(13.5, 600.0), p.fg))
-                .child(label(subtitle, SMALL, p.muted)),
-        )
+        .child(head_left)
         .child(close);
 
     // From row: selectable chips when multiple accounts & new message, else compact inline address.
@@ -569,29 +588,46 @@ fn compose(s: &Ui, f: &ComposeForm, p: &Palette) -> El {
         );
     }
 
+    let mut actions = row()
+        .key("compose-actions")
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
+        .child(btn(
+            "compose-attach",
+            "Attach",
+            Some(&icons::CLIP),
+            None,
+            Kind::Secondary,
+            enabled,
+            p,
+            |s, tx| s.open_attach_dialog(tx),
+        ));
+    if has_draft_state {
+        actions = actions.child(btn(
+            "compose-discard",
+            "Discard",
+            Some(&icons::TRASH),
+            None,
+            Kind::Ghost,
+            enabled,
+            p,
+            |s, _| s.discard_compose_draft(),
+        ));
+    }
     c.child(
-        row()
-            .key("compose-actions")
-            .w_full()
-            .px(16.0)
-            .py(10.0)
-            .gap(8.0)
-            .center_y()
-            .border_sides([1.0, 0.0, 0.0, 0.0], p.border)
-            .child(btn(
-                "compose-attach",
-                "Attach",
-                Some(&icons::CLIP),
-                None,
-                Kind::Secondary,
-                enabled,
-                p,
-                |s, tx| s.open_attach_dialog(tx),
-            ))
+        actions
             .child(el().grow(1.0))
             .child(btn(
                 "compose-cancel",
-                "Cancel",
+                if has_draft_state {
+                    "Save & close"
+                } else {
+                    "Cancel"
+                },
                 None,
                 None,
                 Kind::Ghost,

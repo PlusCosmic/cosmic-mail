@@ -675,7 +675,12 @@ pub fn folder_column(s: &Ui, p: &Palette) -> El {
                     .grow(1.0)
                     .min_w(0.0),
             );
-        if folder.unread_count > 0 {
+        if folder.role == "drafts" {
+            let draft_count = s.drafts_count_for_folder(folder);
+            if draft_count > 0 {
+                b = b.child(label(draft_count.to_string(), font(11.5, 650.0), p.muted));
+            }
+        } else if folder.unread_count > 0 {
             b = b.child(label(
                 folder.unread_count.to_string(),
                 font(11.5, 650.0),
@@ -781,7 +786,7 @@ pub fn footer(s: &Ui, p: &Palette) -> El {
                 .child(label(account_tag(s, &acc.id), SMALL, p.muted)),
         );
     }
-    let total = s.visible_messages().len();
+    let total = s.visible_drafts().len() + s.visible_messages().len();
     let pos = if total > 0 {
         s.selected_index().map_or(0, |i| i + 1)
     } else {
