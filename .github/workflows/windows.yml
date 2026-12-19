@@ -54,7 +54,7 @@ jobs:
   test:
     runs-on: windows-latest
     env:
-      # aws-lc-sys (via reqwest/oauth2) needs NASM on x86_64 MSVC unless it
+      # aws-lc-sys (via reqwest) needs NASM on x86_64 MSVC unless it
       # may use its prebuilt objects; the runner has no NASM.
       AWS_LC_SYS_PREBUILT_NASM: "1"
       # No debug info in CI test builds: far less to write and link.

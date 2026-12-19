@@ -6,7 +6,6 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use super::view::{on_key, view};
 use super::{demo, Filter, Modal, Ui};
 use crate::events::AppEvent;
-use crate::sync::SyncState;
 
 fn runtime(state: Ui) -> Runtime<Ui> {
     let env = Env {
@@ -454,34 +453,6 @@ fn new_inbox_mail_is_prepended_live() {
     assert_eq!(rt.state.messages[0].id, 999);
     assert_eq!(rt.state.unified_unread(), before + 1);
     assert!(rt.find("msg-999").is_some());
-}
-
-#[test]
-fn dead_credentials_toast_once_and_clear_on_recovery() {
-    let mut rt = runtime(demo::state());
-    for _ in 0..3 {
-        rt.state.inbox.event(AppEvent::SyncState {
-            account_id: "a2".into(),
-            state: SyncState::Error,
-            error: Some("invalid_grant".into()),
-            needs_reauth: true,
-        });
-    }
-    poll(&mut rt, 1.0);
-    assert!(rt.state.reauth_required.contains("a2"));
-    assert_eq!(rt.state.toasts.len(), 1, "one toast, not one per retry");
-    assert!(rt
-        .find(&format!("toast-{}", rt.state.toasts[0].id))
-        .is_some());
-
-    rt.state.inbox.event(AppEvent::SyncState {
-        account_id: "a2".into(),
-        state: SyncState::Syncing,
-        error: None,
-        needs_reauth: false,
-    });
-    poll(&mut rt, 2.0);
-    assert!(!rt.state.reauth_required.contains("a2"));
 }
 
 #[test]
@@ -999,6 +970,31 @@ fn add_account_tls_toggle_syncs_default_ports_and_preserves_custom_ports() {
         Some(Modal::AddAccount(f)) => assert_eq!(f.imap_tls, ImapTls::Starttls),
         _ => panic!("expected add-account modal"),
     }
+}
+
+#[test]
+fn gmail_tab_asks_for_an_app_password() {
+    let mut rt = runtime(demo::state());
+    click(&mut rt, "rail-add");
+    click(&mut rt, "tab-gmail");
+    assert!(rt.find("gmail-password").is_some());
+    assert!(rt.find("gmail-app-passwords").is_some());
+    assert!(rt.find("add-imap-host").is_none());
+
+    let error = |rt: &Runtime<Ui>| match &rt.state.modal {
+        Some(Modal::AddAccount(f)) => f.error.clone(),
+        _ => panic!("expected add-account modal"),
+    };
+    click(&mut rt, "gmail-submit");
+    assert_eq!(error(&rt).as_deref(), Some("Email is required"));
+
+    // A password of only the spaces Google shows between groups is no password.
+    if let Some(Modal::AddAccount(f)) = &mut rt.state.modal {
+        f.email.text = "me@gmail.com".into();
+        f.password.text = "   ".into();
+    }
+    click(&mut rt, "gmail-submit");
+    assert_eq!(error(&rt).as_deref(), Some("App password is required"));
 }
 
 #[test]

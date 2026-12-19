@@ -2,7 +2,7 @@
 
 Native mail client for Windows, macOS and Linux (all first-class): a Rust backend and a
 native GPU UI built with [Rune](https://github.com/anomalyco/rune), in one crate. Supports plain IMAP
-accounts and Gmail (OAuth2/XOAUTH2 over IMAP — one sync engine for both).
+accounts and Gmail (standard IMAP with a Google app password — one sync engine for both).
 
 **This document is the contract between the backend (`src/`, UI-agnostic) and the Rune UI
 (`src/ui/`). Both sides must conform to it exactly.** The UI calls `Backend` methods
@@ -27,9 +27,7 @@ src/
   update.rs         # update checks against GitHub Releases; download, SHA-256 check, install at exit
   sync/
     mod.rs          # SyncManager: per-account background task on the tokio runtime, IDLE loop
-    imap.rs         # async-imap + tokio-rustls connector, LOGIN + XOAUTH2
-  auth/
-    oauth.rs        # Gmail OAuth2 (PKCE + loopback redirect), token refresh
+    imap.rs         # async-imap + tokio-rustls connector, LOGIN
   ui/               # the Rune UI
     mod.rs          # Ui state, Inbox (backend results -> UI thread), modal state types
     store.rs        # state transitions (selection, paging, optimistic actions, events)
@@ -50,7 +48,7 @@ tests/
 ## Wire types (shown in TS notation for brevity; Rust structs in `wire.rs` and the named modules)
 
 ```ts
-type AccountKind = "imap" | "gmail";
+type AccountKind = "imap" | "gmail";   // both sign in with a password; "gmail" selects Gmail's behaviour
 
 interface Account {           // accounts.rs::Account (public projection, NO secrets)
   id: string;                 // uuid v4
@@ -126,7 +124,7 @@ type DiscoverySource = "autoconfig" | "ispdb" | "mx" | "srv" | "guess";
 type ImapTls = "implicit" | "starttls";
 
 interface DiscoveredConfig {      // autoconfig.rs — settings discovery result
-  kind: AccountKind;              // "gmail" ⇒ the UI steers the user to the Gmail OAuth tab
+  kind: AccountKind;              // "gmail" ⇒ the UI steers the user to the Gmail (app password) tab
   imapHost: string; imapPort: number;
   imapTls: ImapTls;               // prefers implicit TLS (SSL), falls back to required STARTTLS
   smtpHost: string; smtpPort: number;
@@ -225,9 +223,7 @@ interface UpdateInfo {
 | command | args | returns |
 |---|---|---|
 | `list_accounts` | — | `Account[]` |
-| `add_imap_account` | `input: ImapAccountInput` | `Account` (validates by connecting first) |
-| `start_gmail_oauth` | — | `Account` (opens browser, blocks until redirect or 5 min timeout) |
-| `reauth_gmail_account` | `accountId: string` | `Account` (re-runs the same interactive consent for an **existing** Gmail account, in place — cache/folders/settings untouched; errors without storing anything if the completed consent belongs to a different address than the account's) |
+| `add_imap_account` | `input: ImapAccountInput` | `Account` (validates by connecting first; `kind` is `"gmail"` when `imapHost` is `imap.gmail.com`/`imap.googlemail.com` — the password is then a Google app password — else `"imap"`) |
 | `remove_account` | `accountId: string` | `void` |
 | `rename_account` | `accountId: string, displayName: string` | `Account` (sets the display name outgoing mail is sent under, trimmed; empty sends the bare address. Persists to `accounts.json`; the next `send_message` uses it. Errors if there's no such account) |
 | `add_handed_over_account` | `input: ImapAccountInput` | `Account` (Postmaster's hand-off over the instance socket: refused if an account already has `input.email`, compared case-insensitively; otherwise exactly `add_imap_account`, then emits `AccountsChanged`) |
@@ -274,7 +270,7 @@ shows it in a toast. Backend-only helpers used by the shell (not the UI): `start
 |---|---|---|
 | `mail:new-messages` | `NewMessages` | `{ accountId, folderId, messages: MessageSummary[] }` |
 | `mail:messages-updated` | `MessagesUpdated` | `{ folderId }` (flags changed / deletions — the UI refetches the page) |
-| `mail:sync-state` | `SyncState` | `{ accountId, state: SyncState, error: string \| null, needsReauth: boolean }` (`needsReauth` is `true` only when the failure is classified `AuthExpired` — see the Gmail section — meaning retrying cannot help and the UI should offer Reconnect) |
+| `mail:sync-state` | `SyncState` | `{ accountId, state: SyncState, error: string \| null }` |
 | — | `Activate` | none: show and focus the window (notification click). The shell handles it directly with `AppHandle::open` so it works while the window is closed. |
 | `accounts:changed` | `AccountsChanged` | none: an account was added or removed from outside the UI (Postmaster); the UI reloads the account list, and if it was showing a removed account it falls back to the unified inbox as Remove in Settings does. |
 | `update:available` | `UpdateAvailable` | `UpdateInfo`: the background check found a newer version (once per version), or, with `Settings.updates` `auto`, finished preparing it (`ready: true`). |
@@ -397,7 +393,7 @@ CREATE VIRTUAL TABLE messages_fts USING fts5(
 ```
 
 At startup — synchronously in application setup, before any sync task spawns (so it heals even
-when sync cannot run, e.g. a missing OAuth token) and before the UI requests its first
+when sync cannot run, e.g. a missing password) and before the UI requests its first
 message pages (so no update events are needed) — `store::heal_cached_snippets` recomputes the
 snippet of every row with `body_cached = 1` using the current `snippet_for_body` logic and
 updates only the rows whose snippet actually changes (the FTS `AFTER UPDATE` trigger re-indexes
@@ -417,7 +413,9 @@ Global preferences (non-secret) live in `$XDG_CONFIG_HOME/cosmic-mail/settings.j
 ## Secrets (keyring v4: Windows Credential Manager, macOS Keychain, Linux Secret Service via the zbus store)
 
 - service: `dev.pluscosmic.mail`
-- user key: `imap-password:<account-id>` for IMAP; `oauth-refresh-token:<account-id>` for Gmail.
+- user key: `imap-password:<account-id>`, for both account kinds (a Gmail account's is its app
+  password). `remove_account` also deletes a legacy `oauth-refresh-token:<account-id>` entry, left
+  by Gmail accounts added while Gmail signed in with OAuth.
 - Never write secrets to sqlite, accounts.json, or logs.
 
 ## Desktop integration (all platforms; user-facing summary in DESKTOP.md)
@@ -620,45 +618,23 @@ files separately, so a release can lack this platform's file.
   `rune::tooling::is_headless`) render the built-in demo mailbox (`ui::demo`) and never claim
   the socket, open the profile, start sync, or touch the network.
 
-## Gmail (auth/oauth.rs)
+## Gmail
 
-- OAuth 2.0 authorization-code + PKCE, loopback redirect (`http://127.0.0.1:<random port>`),
-  per RFC 8252. Open the consent URL with `desktop::open_url` (`xdg-open`, http/https only). Scope: `https://mail.google.com/`
-  plus `openid email` (to learn the address). Endpoints:
-  auth `https://accounts.google.com/o/oauth2/v2/auth`, token `https://oauth2.googleapis.com/token`.
-- Client credentials resolve in order (first hit wins):
-  1. Runtime env vars `COSMIC_MAIL_GOOGLE_CLIENT_ID` (+ optional
-     `COSMIC_MAIL_GOOGLE_CLIENT_SECRET`) — dev override.
-  2. `$XDG_CONFIG_HOME/cosmic-mail/google-oauth.json` — `{"clientId": "…",
-     "clientSecret": "…"}` (camelCase; `clientSecret` optional) — user self-provisioning.
-  3. Compile-time baked defaults via `option_env!("COSMIC_MAIL_BUILD_GOOGLE_CLIENT_ID")`
-     (+ `COSMIC_MAIL_BUILD_GOOGLE_CLIENT_SECRET`) — set these env vars when building a
-     packaged release so installs work out of the box. Distinct names from the runtime
-     vars on purpose: a dev shell must never silently bake its credentials into a binary.
-  Shipping/storing these is fine: Google desktop-app client credentials are
-  non-confidential by design (RFC 8252 §8.5 — installed apps can't hold secrets; PKCE
-  secures the flow). The keyring rule covers real secrets — passwords and refresh tokens.
-  If no tier is set, `start_gmail_oauth` returns a clear error explaining how to
-  create credentials. NOTE for actual distribution: the `https://mail.google.com/` scope
-  is a Google "restricted" scope — beyond ~100 users the OAuth consent screen needs
-  Google verification (CASA security assessment); that, not credential plumbing, is the
-  real gate on public packaging.
-- Store refresh token in keyring; access tokens cached in memory with expiry, refreshed on demand.
-- Dead credentials are classified, not just reported: `access_token` tags exactly two failures
-  with the `AuthExpired` marker — a missing keyring entry, and a refresh exchange rejected with
-  OAuth `invalid_grant` (what Google returns when a "Testing"-status client's 7-day refresh token
-  lapses, or the user revoked access). The sync loop downcasts for the marker and emits
-  `mail:sync-state` with `needsReauth: true`; every other failure (network, keyring outage,
-  server 5xx) keeps `needsReauth: false` and remains a plain retryable sync error.
-  `reauth_gmail_account` is the recovery path: same consent flow, then verify the authenticated
-  email matches the account (case-insensitive — a mismatch errors without storing anything),
-  store the new refresh token under the same account id, seed the token cache, restart sync.
-  Removing/re-adding the account (which wipes its local cache) is never required for expired auth.
-- IMAP/SMTP auth: SASL `AUTHENTICATE XOAUTH2` with the raw string
-  `"user=" + email + "\x01auth=Bearer " + access_token + "\x01\x01"`.
-  NOTE: async-imap base64-encodes the authenticator's response itself —
-  do NOT pre-encode (double encoding ⇒ Gmail "Invalid SASL argument").
-  Hosts: `imap.gmail.com:993`, `smtp.gmail.com:587`.
+- A Gmail account is a standard IMAP account: `LOGIN` over IMAP and `PLAIN`/`LOGIN` over SMTP
+  with a **Google app password** (16 characters, created at
+  `https://myaccount.google.com/apppasswords`; the Google account needs 2-Step Verification).
+  No OAuth, no Google Cloud client, no Gmail REST API. Hosts: `imap.gmail.com:993` (implicit
+  TLS), `smtp.gmail.com:587` (STARTTLS).
+- The add-account dialog's Gmail tab asks for the address, a display name and the app password,
+  strips whitespace from the password (Google shows it in four spaced groups), and calls
+  `add_imap_account` with the hosts above and `username = email`.
+- `kind: "gmail"` comes from the IMAP host (`AccountKind::for_imap_host`), so Gmail's servers
+  entered on the IMAP tab make a Gmail account too. The kind no longer selects an auth mechanism;
+  it selects Gmail's behaviour: Sent copies saved by SMTP (no `APPEND`), and one message under
+  several label-folders (read state propagated across them).
+- Accounts added while Gmail signed in with OAuth have no password in the keyring: their sync
+  fails with an error saying to remove the account and add it again with an app password. There
+  is no in-place migration.
 
 ## Compose and SMTP sending (send.rs)
 
@@ -675,10 +651,8 @@ files separately, so a release can lack this platform's file.
   `application/octet-stream` fallback). Total raw attachment size is capped at 25 MiB (checked
   against file metadata before reading bytes into memory, and also surfaced live in the compose
   attachments dock).
-- The selected account supplies the From mailbox and SMTP configuration. Password accounts reuse
-  their keyring-held IMAP password with SMTP `PLAIN`/`LOGIN`; Gmail obtains an access token through
-  `auth/oauth.rs` and uses lettre's `XOAUTH2` mechanism with the raw token (lettre constructs and
-  base64-encodes the SASL response).
+- The selected account supplies the From mailbox and SMTP configuration. Every account reuses
+  its keyring-held IMAP password (for Gmail, the app password) with SMTP `PLAIN`/`LOGIN`.
 - SMTP is always encrypted: port 465 uses implicit TLS; every other configured submission port uses
   required STARTTLS. There is no plaintext or opportunistic-TLS fallback.
 - Reply seeding (`ui/compose.rs`) honours explicit `Reply-To` addresses (`MessageBody.replyToAddrs`)
@@ -970,7 +944,7 @@ IMAP host is `imap.gmail.com`, or MX host ends in `.google.com`/`.googlemail.com
 - Links never navigate anything inside the app. A click on a link calls `Ui::open_link`, which
   accepts only absolute `http`/`https` URLs (`desktop::openable_url`) and hands them to
   `xdg-open` (no shell); `javascript:`, `file:`, `mailto:`, `data:` and relative hrefs are
-  ignored. Shipment tracking chips and the Gmail OAuth consent URL use the same `open_url`.
+  ignored. Shipment tracking chips and the Gmail tab's "Create an app password" link use the same `open_url`.
 
 ## Headless tooling and tests
 

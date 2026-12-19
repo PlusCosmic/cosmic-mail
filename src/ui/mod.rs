@@ -234,8 +234,6 @@ impl Default for AddAccountForm {
 pub struct SettingsState {
     /// Account armed for removal (a second click removes) and when it disarms.
     pub pending_removal: Option<(String, Option<f64>)>,
-    /// The account whose Gmail consent is running.
-    pub reauthing: Option<String>,
     /// The account whose display name is being edited, and the edit.
     pub renaming: Option<Box<(String, TextEdit)>>,
 }
@@ -568,8 +566,6 @@ pub struct Ui {
     /// Local compose drafts per account, newest updated first.
     pub drafts: HashMap<String, Vec<Draft>>,
     pub sync_states: HashMap<String, SyncState>,
-    /// Accounts whose Gmail credentials are dead — Reconnect (not retry) fixes them.
-    pub reauth_required: HashSet<String>,
     pub loading_accounts: bool,
 
     /// True: the list shows every account's inbox.
@@ -671,7 +667,6 @@ impl Ui {
             folders: HashMap::new(),
             drafts: HashMap::new(),
             sync_states: HashMap::new(),
-            reauth_required: HashSet::new(),
             loading_accounts: true,
             unified: true,
             selected_account: None,

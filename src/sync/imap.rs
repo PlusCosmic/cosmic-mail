@@ -1,9 +1,8 @@
 //! IMAP connector and per-session operations built on `async-imap` over
 //! `tokio-rustls`.
 //!
-//! Supports two auth mechanisms:
-//! - `LOGIN` with a keyring password (plain IMAP accounts), and
-//! - SASL `AUTHENTICATE XOAUTH2` (Gmail), via [`async_imap::Authenticator`].
+//! Every account authenticates with `LOGIN` and a keyring password (for Gmail,
+//! a Google app password).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -56,26 +55,6 @@ const TCP_KEEPALIVE_RETRIES: u32 = 3;
 
 /// An authenticated IMAP session over a TLS stream.
 pub type ImapSession = Session<TlsStream<TcpStream>>;
-
-/// SASL authenticator for `XOAUTH2`.
-struct XOAuth2 {
-    user: String,
-    access_token: String,
-}
-
-impl async_imap::Authenticator for &XOAuth2 {
-    type Response = String;
-
-    fn process(&mut self, _challenge: &[u8]) -> Self::Response {
-        // Raw SASL XOAUTH2 string; async-imap base64-encodes the response
-        // itself, so returning it pre-encoded would double-encode it and
-        // Gmail rejects that with "Invalid SASL argument".
-        format!(
-            "user={}\x01auth=Bearer {}\x01\x01",
-            self.user, self.access_token
-        )
-    }
-}
 
 /// Build a rustls client config trusting the OS native roots.
 fn tls_config() -> Result<Arc<ClientConfig>> {
@@ -205,39 +184,23 @@ async fn tls_client_with_config(
     }
 }
 
-/// Connect and authenticate an IMAP session for the given account.
-///
-/// For `imap` accounts the password comes from the keyring; for `gmail`
-/// accounts an OAuth access token is obtained (and refreshed) via
-/// [`crate::auth::oauth`].
+/// Connect and authenticate an IMAP session for the given account with `LOGIN`
+/// and its keyring-held password (for Gmail, a Google app password).
 pub async fn connect(account: &Account) -> Result<ImapSession> {
     let client = tls_client(&account.imap_host, account.imap_port, account.imap_tls).await?;
 
-    match account.kind {
-        AccountKind::Imap => {
-            let password = crate::accounts::get_imap_password(&account.id)
-                .context("no stored IMAP password")?;
-            let session = client
-                .login(&account.username, &password)
-                .await
-                .map_err(|(e, _client)| anyhow!("IMAP LOGIN failed: {e}"))?;
-            Ok(session)
-        }
+    let password = crate::accounts::get_imap_password(&account.id).context(match account.kind {
+        AccountKind::Imap => "no stored IMAP password",
+        // Accounts added while Gmail signed in with OAuth have no password.
         AccountKind::Gmail => {
-            let token = crate::auth::oauth::access_token(&account.id)
-                .await
-                .context("obtaining Gmail access token")?;
-            let auth = XOAuth2 {
-                user: account.username.clone(),
-                access_token: token,
-            };
-            let session = client
-                .authenticate("XOAUTH2", &auth)
-                .await
-                .map_err(|(e, _client)| anyhow!("IMAP XOAUTH2 auth failed: {e}"))?;
-            Ok(session)
+            "no stored Gmail app password — remove this account and add it again with an app password"
         }
-    }
+    })?;
+    let session = client
+        .login(&account.username, &password)
+        .await
+        .map_err(|(e, _client)| anyhow!("IMAP LOGIN failed: {e}"))?;
+    Ok(session)
 }
 
 /// A folder discovered on the server.

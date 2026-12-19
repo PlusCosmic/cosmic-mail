@@ -85,7 +85,7 @@ pub fn welcome(s: &Ui, p: &Palette) -> El {
                 .border_sides([0.0, 0.0, 1.0, 0.0], p.border)
                 .child(label("Add an account", display(24.0), p.fg))
                 .child(label(
-                    "Gmail signs in with Google. Anything else uses IMAP.",
+                    "Gmail signs in with an app password. Anything else uses IMAP.",
                     SMALL,
                     p.muted,
                 )),
@@ -99,7 +99,7 @@ pub fn welcome(s: &Ui, p: &Palette) -> El {
                 .child(
                     btn(
                         "welcome-gmail",
-                        "Sign in with Google",
+                        "Add a Gmail account",
                         Some(&icons::MAIL),
                         None,
                         Kind::Secondary,

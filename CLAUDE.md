@@ -5,7 +5,7 @@ keep instructions tool-agnostic unless a section explicitly names a tool.
 
 Native mail client for Windows, macOS and Linux — all three first-class, none favoured.
 One Rust crate: the backend (`src/`, UI-agnostic) and a native GPU UI built with
-[Rune](https://github.com/anomalyco/rune) (`src/ui/`). IMAP + Gmail (OAuth2→XOAUTH2),
+[Rune](https://github.com/anomalyco/rune) (`src/ui/`). IMAP + Gmail (app password),
 native notifications and keyring per platform, and the PlusCosmic UI foundation's look
 (`rune-theme-foundation`: colour schemes, light/dark, type).
 

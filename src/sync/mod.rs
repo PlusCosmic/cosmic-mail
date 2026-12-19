@@ -160,18 +160,11 @@ impl SyncManager {
 }
 
 /// Emit `mail:sync-state`.
-fn emit_state(
-    events: &Events,
-    account_id: &str,
-    state: SyncState,
-    error: Option<String>,
-    needs_reauth: bool,
-) {
+fn emit_state(events: &Events, account_id: &str, state: SyncState, error: Option<String>) {
     events.emit(AppEvent::SyncState {
         account_id: account_id.to_string(),
         state,
         error,
-        needs_reauth,
     });
 }
 
@@ -193,13 +186,11 @@ async fn account_loop(events: Events, on_action: ActionHandler, db: Db, account:
             }
             Err(err) => {
                 tracing::warn!(error = %err, "sync cycle failed");
-                let needs_reauth = crate::auth::oauth::is_auth_expired(&err);
                 emit_state(
                     &events,
                     &account.id,
                     SyncState::Error,
                     Some(err.to_string()),
-                    needs_reauth,
                 );
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -223,7 +214,7 @@ async fn run_once(
     // Real work is about to start: connect, discover folders, fetch/upsert
     // envelopes, prefetch bodies. Report Syncing for exactly this span, not for
     // the IDLE waits that follow (see Idle emissions below).
-    emit_state(events, &account.id, SyncState::Syncing, None, false);
+    emit_state(events, &account.id, SyncState::Syncing, None);
 
     let mut session = imap::connect(account).await?;
 
@@ -266,7 +257,7 @@ async fn run_once(
     let Some(inbox_name) = inbox else {
         // No inbox: nothing left to do this cycle; settle to Idle before
         // waiting for the next one.
-        emit_state(events, &account.id, SyncState::Idle, None, false);
+        emit_state(events, &account.id, SyncState::Idle, None);
         tokio::time::sleep(POLL_INTERVAL).await;
         let _ = session.logout().await;
         return Ok(());
@@ -396,11 +387,11 @@ async fn run_once(
         // time, or the connection could sit un-exercised for up to 25
         // minutes, exactly the blind window this fix exists to shrink.
         let wait_budget = idle_wait_budget(remaining_until_deadline, IDLE_REISSUE_INTERVAL);
-        emit_state(events, &account.id, SyncState::Idle, None, false);
+        emit_state(events, &account.id, SyncState::Idle, None);
         match idle_wait(session, wait_budget).await? {
             IdleOutcome::NewData(live) => {
                 session = live;
-                emit_state(events, &account.id, SyncState::Syncing, None, false);
+                emit_state(events, &account.id, SyncState::Syncing, None);
                 // Deliberately no prefetch here: the wakeup means new mail is
                 // waiting, so the only thing that should happen next is the
                 // loop's re-sync and its notification. Prefetch runs after
@@ -426,7 +417,7 @@ async fn run_once(
                         // account would periodically do real network and
                         // cache work while the UI still says "synced", for as
                         // long as that pass takes.
-                        emit_state(events, &account.id, SyncState::Syncing, None, false);
+                        emit_state(events, &account.id, SyncState::Syncing, None);
                         continue;
                     }
                     IdleTimeoutAction::EndCycle => break,
@@ -1083,7 +1074,6 @@ mod tests {
             "acct-1",
             SyncState::Error,
             Some("connection refused".to_string()),
-            false,
         );
         assert_eq!(
             seen.lock().unwrap().as_slice(),
@@ -1091,25 +1081,8 @@ mod tests {
                 account_id: "acct-1".to_string(),
                 state: SyncState::Error,
                 error: Some("connection refused".to_string()),
-                needs_reauth: false,
             }]
         );
-    }
-
-    #[test]
-    fn auth_expired_marker_is_detectable_through_context_chain() {
-        // The marker is attached as *context* mid-chain (see oauth::access_token)
-        // and the sync loop downcasts through however many contexts the connect
-        // path stacked on top; it must be found regardless of position.
-        let err = anyhow::anyhow!("Server returned error response: invalid_grant")
-            .context("refreshing access token")
-            .context(crate::auth::oauth::AuthExpired)
-            .context("obtaining Gmail access token")
-            .context("connecting IMAP");
-        assert!(crate::auth::oauth::is_auth_expired(&err));
-
-        let plain = anyhow::anyhow!("connection refused").context("connecting IMAP");
-        assert!(!crate::auth::oauth::is_auth_expired(&plain));
     }
 
     #[test]

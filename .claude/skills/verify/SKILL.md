@@ -90,11 +90,6 @@ in the background with its log to a file.
 
 ## Environment caveats
 
-- Gmail OAuth token exchange fails in a sandbox-launched dev process
-  ("obtaining Gmail access token", red "sync error" status) even though
-  `~/.config/cosmic-mail/google-oauth.json` exists — the IMAP account still
-  syncs. Don't chase this as an app bug; drive Gmail-dependent flows another way
-  or verify at the store layer.
 - On the live window this is the user's real mailbox. Selecting an unread message marks
   it read on the server — restore with "Mark unread" or `u`, and verify in sqlite. Never
   drive account removal.

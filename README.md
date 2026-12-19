@@ -6,8 +6,8 @@ looks and behaves the same on all three.
 
 The application is written in Rust, with a native GPU-rendered interface built on
 [Rune](https://github.com/anomalyco/rune) (no webview). Gmail and
-password-based IMAP accounts share the same IMAP sync engine; Gmail authenticates with
-OAuth 2.0 rather than an app password.
+password-based IMAP accounts share the same IMAP sync engine; Gmail signs in with a
+Google app password.
 
 > [!NOTE]
 > Cosmic Mail is under active development. Reading, syncing, composing, search,
@@ -17,7 +17,7 @@ OAuth 2.0 rather than an app password.
 
 ## Highlights
 
-- Gmail OAuth 2.0 (PKCE) and implicit-TLS IMAP account support
+- Gmail (app password) and IMAP account support, implicit TLS or STARTTLS
 - Automatic account discovery: autoconfig, ISPDB, MX and SRV lookups
 - Fast local SQLite cache with lazy message-body fetching
 - IMAP IDLE for near-real-time inbox updates, with polling for servers without it
@@ -73,8 +73,7 @@ cd cosmic-mail
 cargo run
 ```
 
-`cargo run -- --background` starts without a window (sync and notifications only). Gmail also
-requires your own Google OAuth desktop client credentials. The
+`cargo run -- --background` starts without a window (sync and notifications only). The
 [setup guide](docs/SETUP.md) covers account configuration, local data, and keyboard
 shortcuts.
 

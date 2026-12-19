@@ -6,10 +6,10 @@ Documentation for agents and humans picking up this project without prior contex
 | doc | what it gives you |
 |---|---|
 | this file | 2-minute project overview |
-| [SETUP.md](SETUP.md) | Requirements, account setup, Gmail OAuth, keyboard shortcuts, and local data locations |
+| [SETUP.md](SETUP.md) | Requirements, account setup, Gmail app passwords, keyboard shortcuts, and local data locations |
 | [TERMINOLOGY.md](TERMINOLOGY.md) | Shared names and concise definitions for UI surfaces, mail concepts, sync behavior, and application architecture |
 | [DESKTOP.md](DESKTOP.md) | How the app fits Windows, macOS and Linux: appearance, notifications, the background process, the tray |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | **The binding contract** between the backend and the Rune UI: backend operations, events, wire types, DB schema, module layout, sync/notification/oauth/discovery specs. Conform to it exactly; update it in the same change that alters the API surface. |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | **The binding contract** between the backend and the Rune UI: backend operations, events, wire types, DB schema, module layout, sync/notification/Gmail/discovery specs. Conform to it exactly; update it in the same change that alters the API surface. |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | Build/run/test commands, verification workflow, local state paths, how to test each subsystem |
 | [RELEASING.md](RELEASING.md) | How a merge to `main` becomes a Windows installer, a macOS disk image and an Arch package |
 | [GOTCHAS.md](GOTCHAS.md) | Hard-won, non-obvious lessons (each one cost real debugging time — read before touching deps, TLS, SASL, or file watchers) |
@@ -29,7 +29,7 @@ Design goals, in priority order:
    keyboard-driven, minimal chrome. The look is the UI foundation's
    (`rune-theme-foundation`) everywhere: its colour schemes, light and dark, and its type.
 2. **One sync engine for both account kinds** — plain IMAP (password) and Gmail
-   (OAuth2 PKCE → SASL XOAUTH2 over IMAP). No Gmail REST API.
+   (standard IMAP with a Google app password). No OAuth, no Gmail REST API.
 3. **Local-first** — SQLite (WAL) envelope/body cache; lazy body fetch; IMAP IDLE for
    push; secrets only in the platform keyring (Credential Manager, Keychain, Secret
    Service), never on disk.
@@ -40,7 +40,7 @@ Design goals, in priority order:
 docs/               you are here (ARCHITECTURE.md = the contract)
 src/                backend: backend.rs (the operations the UI calls), events.rs (AppEvent),
                     store.rs, accounts.rs, settings.rs, paths.rs, notifications.rs, autoconfig.rs,
-                    desktop.rs, sync/{mod,imap}.rs, auth/oauth.rs, wire.rs
+                    desktop.rs, sync/{mod,imap}.rs, wire.rs
 src/app.rs          startup: single instance, tokio runtime, tray, window
 src/ui/             Rune UI: mod.rs (state + Inbox), store.rs (state transitions),
                     view/{mod,chrome,list,reader,modals}.rs, html.rs, images.rs, theme.rs,

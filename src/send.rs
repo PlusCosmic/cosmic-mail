@@ -10,7 +10,7 @@ use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart, Singl
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
-use crate::accounts::{self, Account, AccountKind};
+use crate::accounts::{self, Account};
 use crate::sync::imap::normalize_message_id;
 use crate::wire::{Draft, SendMessageInput};
 
@@ -39,24 +39,11 @@ pub async fn send(
 ) -> Result<Vec<u8>> {
     let message = build_message(account, input, reply)?;
     let raw = message.formatted();
-    let (credentials, mechanisms) = match account.kind {
-        AccountKind::Imap => (
-            Credentials::new(
-                account.username.clone(),
-                accounts::get_imap_password(&account.id)?,
-            ),
-            vec![Mechanism::Plain, Mechanism::Login],
-        ),
-        AccountKind::Gmail => (
-            Credentials::new(
-                account.username.clone(),
-                crate::auth::oauth::access_token(&account.id)
-                    .await
-                    .context("obtaining Gmail access token")?,
-            ),
-            vec![Mechanism::Xoauth2],
-        ),
-    };
+    let credentials = Credentials::new(
+        account.username.clone(),
+        accounts::get_imap_password(&account.id)?,
+    );
+    let mechanisms = vec![Mechanism::Plain, Mechanism::Login];
 
     let builder = if account.smtp_port == 465 {
         AsyncSmtpTransport::<Tokio1Executor>::relay(&account.smtp_host)
@@ -413,6 +400,7 @@ fn parse_recipient(raw: &str) -> Result<Mailbox> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accounts::AccountKind;
 
     fn account() -> Account {
         Account {

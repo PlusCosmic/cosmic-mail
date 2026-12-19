@@ -910,31 +910,103 @@ fn add_account(_s: &Ui, f: &AddAccountForm, p: &Palette) -> El {
             );
         }
         AddTab::Gmail => {
-            body = body.child(
-                text(
-                    "Sign in with Google to add a Gmail account. A browser window will open \
-                     for consent; this window waits until you finish.",
+            body = body
+                .child(
+                    text(
+                        "Gmail signs in with an app password: a 16-character password Google \
+                         creates for one app. It needs 2-Step Verification on your Google \
+                         account, and replaces your normal password here.",
+                    )
+                    .font(font(12.5, 400.0))
+                    .color(p.muted)
+                    .wrap()
+                    .w_full(),
                 )
-                .font(font(12.5, 400.0))
-                .color(p.muted)
-                .wrap()
-                .w_full(),
-            );
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .child(
+                            field(
+                                "gmail-email",
+                                "Email",
+                                &f.email,
+                                "you@gmail.com",
+                                p,
+                                enabled,
+                                account_field!(email),
+                                |e| e,
+                            )
+                            .grow(1.0)
+                            .min_w(0.0),
+                        )
+                        .child(
+                            field(
+                                "gmail-display-name",
+                                "Display name",
+                                &f.display_name,
+                                "",
+                                p,
+                                enabled,
+                                account_field!(display_name),
+                                |e| e,
+                            )
+                            .grow(1.0)
+                            .min_w(0.0),
+                        ),
+                )
+                .child(field(
+                    "gmail-password",
+                    "App password",
+                    &f.password,
+                    "16 characters",
+                    p,
+                    enabled,
+                    account_field!(password),
+                    |e| {
+                        e.secure()
+                            .on_submit(|s: &mut Ui, _tx: &mut Tx| s.submit_gmail_account())
+                    },
+                ));
             if let Some(err) = &f.error {
                 body = body.child(error_line(err, p));
             }
-            body = body.child(row().w_full().justify_center().child(button(
-                "gmail-signin",
-                if f.busy {
-                    "Waiting for Google…"
-                } else {
-                    "Sign in with Google"
-                },
-                p,
-                true,
-                enabled,
-                |s, _| s.start_gmail_oauth(),
-            )));
+            body = body.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(btn(
+                        "gmail-app-passwords",
+                        "Create an app password",
+                        Some(&icons::EXTERNAL),
+                        None,
+                        Kind::Secondary,
+                        true,
+                        p,
+                        |s, _| s.open_link(crate::accounts::GMAIL_APP_PASSWORDS_URL),
+                    ))
+                    .child(el().grow(1.0))
+                    .child(button(
+                        "gmail-cancel",
+                        "Cancel",
+                        p,
+                        false,
+                        enabled,
+                        |s, _| s.close_modal(),
+                    ))
+                    .child(button(
+                        "gmail-submit",
+                        if f.busy {
+                            "Connecting…"
+                        } else {
+                            "Add account"
+                        },
+                        p,
+                        true,
+                        enabled,
+                        |s, _| s.submit_gmail_account(),
+                    )),
+            );
         }
     }
 
@@ -978,7 +1050,7 @@ fn discovery_status(f: &AddAccountForm, p: &Palette) -> Option<El> {
     if d.kind == DiscoveredKind::Gmail {
         return Some(
             line(
-                "This address is hosted by Google — use Google sign-in instead",
+                "This address is hosted by Google — add it with a Gmail app password",
                 p.info,
                 &icons::MAIL,
             )
@@ -1349,14 +1421,10 @@ fn settings(s: &Ui, st: &SettingsState, p: &Palette) -> El {
     let mut accounts = col().key("settings-accounts").w_full().gap(6.0);
     for acc in &s.accounts {
         let id = acc.id.clone();
-        let expired = s.reauth_required.contains(&acc.id);
         let kind = if s.is_gmail(&acc.id) { "Gmail" } else { "IMAP" };
-        let mut info = row()
+        let info = row()
             .gap(0.0)
             .child(label(acc.email.clone(), SMALL, p.muted).truncate().shrink());
-        if expired {
-            info = info.child(label(" · sign-in expired", font(11.5, 600.0), p.error));
-        }
         let name = if acc.display_name.is_empty() {
             acc.email.clone()
         } else {
@@ -1502,23 +1570,6 @@ fn settings(s: &Ui, st: &SettingsState, p: &Palette) -> El {
                 true,
                 move |s, _| s.start_rename(&rename_id),
             ));
-            if s.is_gmail(&acc.id) {
-                let reauth_id = id.clone();
-                let busy = st.reauthing.is_some();
-                let caption = if st.reauthing.as_deref() == Some(acc.id.as_str()) {
-                    "Waiting for Google…"
-                } else {
-                    "Reconnect"
-                };
-                r = r.child(button(
-                    format!("reconnect-{id}"),
-                    caption,
-                    p,
-                    expired,
-                    !busy,
-                    move |s, _| s.reauth_account(reauth_id.clone()),
-                ));
-            }
             let remove_id = id.clone();
             r = r.child(
                 button(

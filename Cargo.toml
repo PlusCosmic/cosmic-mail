@@ -56,7 +56,6 @@ url = "2.5.8"
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 notify-rust = "4.18.0"
 chrono = { version = "0.4.45", features = ["serde"] }
-oauth2 = "5.0.0"
 lettre = { version = "0.11.22", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1", "tokio1-rustls-tls"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
@@ -64,7 +63,7 @@ keyring = { version = "4.1.4", features = ["v1"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls", "http2", "charset"] }
 uuid = { version = "1", features = ["v4"] }
 # Checks downloaded updates against the SHA-256 digests GitHub lists (update.rs). Already in
-# the tree through oauth2; keep the same 0.10 line.
+# the tree transitively; keep the same 0.10 line.
 sha2 = "0.10"
 tempfile = "3"
 futures = "0.3"
