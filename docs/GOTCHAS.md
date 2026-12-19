@@ -6,7 +6,7 @@ related area. When you learn a new one, add it.
 ## Dependencies / crate APIs
 
 - **Crate APIs have drifted from what models remember.** keyring 4 (keyring-core 1.0),
-  oauth2 5 (typestate client), reqwest 0.13 (`rustls-tls` feature renamed to `rustls`),
+  reqwest 0.13 (`rustls-tls` feature renamed to `rustls`),
   notify 8, async-imap 0.11, hickory-resolver 0.26. **Do not write dep-facing code from
   memory** — read the vendored sources in `~/.cargo/registry/src/*/<crate>-<version>/`
   first. (hickory 0.26: `TokioResolver::builder_tokio()?.build()?`; records expose the
@@ -27,26 +27,16 @@ related area. When you learn a new one, add it.
 ## TLS / auth
 
 - **rustls panics at the first TLS connection, not at startup**, when both crypto
-  backends are in the tree (`lettre` → `ring`, `reqwest`/`oauth2` → `aws-lc-rs`):
+  backends are in the tree (`lettre` → `ring`, `reqwest` → `aws-lc-rs`):
   "Could not automatically determine the process-level CryptoProvider". Fix lives at the
   top of `app.rs::run()`: `rustls::crypto::ring::default_provider().install_default()`
   (the E2E harness installs it too).
   If you add/remove TLS-using deps, keep that line, and remember a panic in a tokio
   worker **kills the task silently, not the app** — the UI keeps running while sync is dead.
-- **async-imap base64-encodes SASL authenticator responses itself.** `Authenticator::
-  process()` must return the **raw** XOAUTH2 string (`user=<email>\x01auth=Bearer
-  <token>\x01\x01`). Pre-encoding double-encodes and Gmail rejects it with
-  `Invalid SASL argument` (its own test suite proves the encoding: `"foo"` → `Zm9v`).
-- Gmail `AUTHENTICATE` failing *after* a token was obtained = wire-format problem;
-  failing at "obtaining Gmail access token" = missing client-id env or keyring issue.
-- **Google OAuth clients in "Testing" publishing status expire refresh tokens after 7
-  days.** The failure surfaces as `invalid_grant` on the *refresh exchange*, never at
-  IMAP `AUTHENTICATE`. `auth/oauth.rs` tags exactly that case (plus a missing keyring
-  entry) with the `AuthExpired` marker so sync emits `needsReauth: true` and Settings
-  offers in-place **Reconnect** (`Backend::reauth_gmail_account`). Never tell users to remove and
-  re-add the account for expired auth — that wipes their local mail cache for nothing.
-  Don't broaden the classification: network/server/keyring-outage failures must stay
-  plain retryable errors or a flaky network starts demanding pointless re-consents.
+- **Gmail is plain `LOGIN` with a Google app password** — no OAuth, no XOAUTH2. An
+  `[AUTHENTICATIONFAILED]` from `imap.gmail.com` means a wrong or revoked app password, or an
+  account without 2-Step Verification (which cannot create one); the account's normal password
+  never works. Google displays app passwords with spaces; the Gmail tab strips them.
 
 ## Platform / desktop
 

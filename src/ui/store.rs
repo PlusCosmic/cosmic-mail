@@ -347,8 +347,6 @@ impl Ui {
                 // as Remove in Settings does.
                 ui.sync_states
                     .retain(|id, _| accounts.iter().any(|a| &a.id == id));
-                ui.reauth_required
-                    .retain(|id| accounts.iter().any(|a| &a.id == id));
                 ui.pending_seen
                     .retain(|_, p| accounts.iter().any(|a| a.id == p.account_id));
                 ui.pending_removals
@@ -463,18 +461,43 @@ impl Ui {
         );
     }
 
-    /// Run the Gmail OAuth flow from the add-account dialog.
-    pub fn start_gmail_oauth(&mut self) {
+    /// Submit the add-account dialog's Gmail form: the address and a Google app
+    /// password, over Gmail's fixed IMAP/SMTP servers.
+    pub fn submit_gmail_account(&mut self) {
         let Some(Modal::AddAccount(form)) = &mut self.modal else {
             return;
         };
         if form.busy {
             return;
         }
+        let email = form.email.text.trim().to_string();
+        // Google shows app passwords in four spaced groups; the spaces aren't part of it.
+        let password: String = form
+            .password
+            .text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let required = [(&email, "Email"), (&password, "App password")];
+        if let Some((_, name)) = required.iter().find(|(v, _)| v.is_empty()) {
+            form.error = Some(format!("{name} is required"));
+            return;
+        }
+        let input = ImapAccountInput {
+            email: email.clone(),
+            display_name: form.display_name.text.trim().to_string(),
+            imap_host: crate::accounts::GMAIL_IMAP_HOST.to_string(),
+            imap_port: 993,
+            imap_tls: crate::accounts::ImapTls::Implicit,
+            smtp_host: crate::accounts::GMAIL_SMTP_HOST.to_string(),
+            smtp_port: 587,
+            username: email,
+            password,
+        };
         form.error = None;
         form.busy = true;
         self.spawn(
-            |b| async move { b.start_gmail_oauth().await },
+            move |b| async move { b.add_imap_account(input).await },
             |ui, result, _| ui.account_added(result),
         );
     }
@@ -506,6 +529,10 @@ impl Ui {
         let Some(Modal::AddAccount(form)) = &mut self.modal else {
             return;
         };
+        // The Gmail tab has no server settings to discover.
+        if form.tab == AddTab::Gmail {
+            return;
+        }
         let email = form.email.text.trim().to_string();
         let at = email.find('@');
         let looks_like_email =
@@ -604,34 +631,6 @@ impl Ui {
         }
     }
 
-    /// Re-run Gmail consent for an existing account, in place.
-    pub fn reauth_account(&mut self, account_id: String) {
-        if let Some(Modal::Settings(st)) = &mut self.modal {
-            if st.reauthing.is_some() {
-                return;
-            }
-            st.reauthing = Some(account_id.clone());
-        }
-        self.spawn(
-            move |b| async move {
-                let r = b.reauth_gmail_account(account_id.clone()).await;
-                (account_id, r)
-            },
-            |ui, (account_id, result), _| {
-                if let Some(Modal::Settings(st)) = &mut ui.modal {
-                    st.reauthing = None;
-                }
-                match result {
-                    Ok(account) => {
-                        ui.reauth_required.remove(&account_id);
-                        ui.toast(format!("Reconnected {}", account.email), false);
-                    }
-                    Err(err) => ui.error("Failed to reconnect account", err),
-                }
-            },
-        );
-    }
-
     /// The settings dialog's "Edit name": edit an account's display name in place.
     pub fn start_rename(&mut self, account_id: &str) {
         let Some(acc) = self.accounts.iter().find(|a| a.id == account_id) else {
@@ -706,7 +705,6 @@ impl Ui {
                 Ok(()) => {
                     ui.folders.remove(&account_id);
                     ui.sync_states.remove(&account_id);
-                    ui.reauth_required.remove(&account_id);
                     ui.pending_seen.retain(|_, p| p.account_id != account_id);
                     ui.pending_removals.retain(|_, acc| acc != &account_id);
                     ui.pending_folder_reload.remove(&account_id);
@@ -2079,8 +2077,7 @@ impl Ui {
                 account_id,
                 state,
                 error,
-                needs_reauth,
-            } => self.on_sync_state(account_id, state, error, needs_reauth),
+            } => self.on_sync_state(account_id, state, error),
             AppEvent::Activate => self.activate_requested = true,
             AppEvent::AccountsChanged => self.load_accounts(),
             AppEvent::UpdateAvailable(info) => self.on_update_available(info),
@@ -2168,43 +2165,18 @@ impl Ui {
         }
     }
 
-    fn on_sync_state(
-        &mut self,
-        account_id: String,
-        state: SyncState,
-        error: Option<String>,
-        needs_reauth: bool,
-    ) {
+    fn on_sync_state(&mut self, account_id: String, state: SyncState, error: Option<String>) {
         self.sync_states.insert(account_id.clone(), state);
-        if state == SyncState::Error && needs_reauth {
-            // Dead credentials fail every retry identically: flag the account
-            // and toast once on the transition, not per retry.
-            if self.reauth_required.insert(account_id.clone()) {
-                let email = self
-                    .accounts
-                    .iter()
-                    .find(|a| a.id == account_id)
-                    .map(|a| a.email.clone())
-                    .unwrap_or_else(|| "an account".to_string());
-                self.toast(
-                    format!("Gmail sign-in expired for {email} — reconnect it from Settings"),
-                    true,
-                );
-            }
-        } else if state == SyncState::Error {
+        if state == SyncState::Error {
             if let Some(error) = error {
                 self.error("Sync error", error);
             }
-        } else {
-            // Sync is running again (e.g. after a reconnect).
-            self.reauth_required.remove(&account_id);
         }
         if state == SyncState::Idle {
             self.request_load_folders(account_id);
         }
     }
 
-    /// Whether this account is Gmail (offers Reconnect).
     /// The account's colour slot (`Palette::slot`): its place in the account list, so
     /// the first accounts get clearly different colours.
     pub fn account_slot(&self, account_id: &str) -> usize {
@@ -2485,7 +2457,6 @@ mod tests {
                 account_id: "a1".into(),
                 state: SyncState::Idle,
                 error: None,
-                needs_reauth: false,
             },
             &mut tx,
         );

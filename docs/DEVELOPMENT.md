@@ -92,9 +92,7 @@ exits. Quit it first:
   "Show the window title bar" is off (read at startup), with Wayland app id / X11 class
   `cosmic-mail`, which window-manager rules (and, under Hyprland, the `hyprctl` focus
   fallback) match on.
-- Gmail OAuth credential setup and precedence are documented in [SETUP.md](SETUP.md#gmail).
-  Without a credential source, Gmail sign-in and token refresh fail with a clear error;
-  `obtaining Gmail access token` warnings mean credentials are missing in that process.
+- Gmail accounts sign in with a Google app password; setup is in [SETUP.md](SETUP.md#gmail).
 
 ## Local state (wipe these to reset the app)
 
@@ -109,7 +107,7 @@ Windows both `%APPDATA%\cosmic-mail`):
 | global preferences (no secrets) | config: `settings.json` |
 | UI preferences (scheme, appearance, pane split) | config: `ui.json` |
 | message cache (SQLite, WAL) | data: `mail.db` |
-| secrets | platform keyring (Credential Manager / Keychain / Secret Service), service `dev.pluscosmic.mail`, keys `imap-password:<id>` / `oauth-refresh-token:<id>` |
+| secrets | platform keyring (Credential Manager / Keychain / Secret Service), service `dev.pluscosmic.mail`, key `imap-password:<id>` |
 
 Inspect sync progress without the UI (Linux path shown):
 `sqlite3 ~/.local/share/cosmic-mail/mail.db 'SELECT name, role, total_count, unread_count FROM folders;'`
@@ -207,8 +205,8 @@ Inspect sync progress without the UI (Linux path shown):
   installer and with the portable zip.
 - **Discovery**: `cargo test --lib -- --ignored` covers ISPDB (gmx.de), provider
   autoconfig (fastmail.com), and the MX→provider path (pluscosmic.dev/Purelymail).
-- **Gmail e2e**: verified working 2026-07-09 (OAuth → XOAUTH2 → folder LIST → envelope
-  sync → UI). Do not wipe local account data unless the test explicitly requires it.
+- **Gmail e2e**: app-password `LOGIN` against Gmail is not yet live-verified (the OAuth path it
+  replaced was, 2026-07-09). Do not wipe local account data unless the test explicitly requires it.
 
 ## Logging
 

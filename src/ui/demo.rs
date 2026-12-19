@@ -32,6 +32,7 @@ pub const SCENES: &[Scene] = &[
     ("move", move_picker),
     ("add-account", add_account),
     ("add-account-starttls", add_account_starttls),
+    ("add-account-gmail", add_account_gmail),
     ("settings", settings),
     ("settings-update", settings_update),
     ("settings-rename", settings_rename),
@@ -514,8 +515,19 @@ fn add_account_starttls(s: &mut Ui) {
     s.modal = Some(Modal::AddAccount(Box::new(form)));
 }
 
+fn add_account_gmail(s: &mut Ui) {
+    let mut form = AddAccountForm::new();
+    form.tab = super::AddTab::Gmail;
+    form.email.text = "harry.leach@gmail.com".into();
+    form.display_name.text = "Harry".into();
+    form.email.focused = false;
+    form.email_was_focused = false;
+    form.password.text = "abcd efgh ijkl mnop".into();
+    form.password.focused = true;
+    s.modal = Some(Modal::AddAccount(Box::new(form)));
+}
+
 fn settings(s: &mut Ui) {
-    s.reauth_required.insert("a2".into());
     s.modal = Some(Modal::Settings(SettingsState::default()));
 }
 

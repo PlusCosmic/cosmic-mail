@@ -2,7 +2,7 @@
 //!
 //! Non-secret account configuration is stored in
 //! `<config dir>/cosmic-mail/accounts.json` ([`crate::paths::config_dir`]).
-//! Secrets (IMAP passwords, Gmail OAuth refresh tokens) live only in the
+//! Secrets (IMAP passwords, including Gmail app passwords) live only in the
 //! platform keyring (Credential Manager, Keychain, Secret Service) via the
 //! `keyring` crate and are never written to disk or logged.
 
@@ -15,14 +15,38 @@ use serde::{Deserialize, Serialize};
 /// Keyring service name (shared by all secrets for this app).
 pub const KEYRING_SERVICE: &str = "dev.pluscosmic.mail";
 
-/// The kind of account, determining the auth mechanism used for IMAP/SMTP.
+/// The kind of account. Both kinds authenticate with a keyring-held password
+/// (`LOGIN` over IMAP, `PLAIN`/`LOGIN` over SMTP); the kind selects provider
+/// behaviour (Gmail's labels-as-folders and auto-saved Sent copies).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AccountKind {
     /// Plain IMAP with a password stored in the keyring.
     Imap,
-    /// Gmail via OAuth2/XOAUTH2.
+    /// Gmail over standard IMAP, signed in with a Google app password.
     Gmail,
+}
+
+/// Gmail's IMAP host (and its legacy alias).
+pub const GMAIL_IMAP_HOST: &str = "imap.gmail.com";
+/// Gmail's SMTP submission host.
+pub const GMAIL_SMTP_HOST: &str = "smtp.gmail.com";
+/// Where a Google account creates app passwords (needs 2-Step Verification).
+pub const GMAIL_APP_PASSWORDS_URL: &str = "https://myaccount.google.com/apppasswords";
+
+impl AccountKind {
+    /// The kind an account on this IMAP host is: Gmail's servers make a Gmail
+    /// account however the settings were entered, anything else is plain IMAP.
+    pub fn for_imap_host(host: &str) -> Self {
+        let host = host.trim().trim_end_matches('.');
+        if host.eq_ignore_ascii_case(GMAIL_IMAP_HOST)
+            || host.eq_ignore_ascii_case("imap.googlemail.com")
+        {
+            AccountKind::Gmail
+        } else {
+            AccountKind::Imap
+        }
+    }
 }
 
 /// How the IMAP connection establishes TLS.
@@ -64,10 +88,10 @@ pub struct Account {
     pub email: String,
     /// Human display name.
     pub display_name: String,
-    /// Account kind (auth mechanism).
+    /// Account kind (provider behaviour).
     pub kind: AccountKind,
 
-    // Connection details. For Gmail these are hardcoded to the Gmail servers.
+    // Connection details.
     /// IMAP host, e.g. `imap.gmail.com`.
     pub imap_host: String,
     /// IMAP port (typically 993 for implicit TLS, 143 for STARTTLS).
@@ -153,7 +177,9 @@ fn imap_password_key(account_id: &str) -> String {
     format!("imap-password:{account_id}")
 }
 
-fn oauth_refresh_token_key(account_id: &str) -> String {
+/// Key of the refresh token Gmail accounts stored while they signed in with OAuth;
+/// only ever deleted now.
+fn legacy_oauth_refresh_token_key(account_id: &str) -> String {
     format!("oauth-refresh-token:{account_id}")
 }
 
@@ -189,30 +215,17 @@ pub fn get_imap_password(account_id: &str) -> Result<String> {
         .context("reading IMAP password from keyring")
 }
 
-/// Store the Gmail OAuth refresh token for the given account.
-pub fn set_oauth_refresh_token(account_id: &str, token: &str) -> Result<()> {
-    entry(&oauth_refresh_token_key(account_id))?
-        .set_password(token)
-        .context("storing OAuth refresh token in keyring")?;
-    Ok(())
-}
-
-/// Fetch the Gmail OAuth refresh token for the given account.
-pub fn get_oauth_refresh_token(account_id: &str) -> Result<String> {
-    entry(&oauth_refresh_token_key(account_id))?
-        .get_password()
-        .context("reading OAuth refresh token from keyring")
-}
-
-/// Best-effort deletion of all secrets for an account (ignores missing entries).
-pub fn delete_secrets(account_id: &str, kind: AccountKind) {
-    let key = match kind {
-        AccountKind::Imap => imap_password_key(account_id),
-        AccountKind::Gmail => oauth_refresh_token_key(account_id),
-    };
-    if let Ok(entry) = entry(&key) {
-        // Ignore NoEntry / other deletion errors — this is best effort.
-        let _ = entry.delete_credential();
+/// Best-effort deletion of all secrets for an account (ignores missing entries),
+/// including the OAuth refresh token Gmail accounts held before app passwords.
+pub fn delete_secrets(account_id: &str) {
+    for key in [
+        imap_password_key(account_id),
+        legacy_oauth_refresh_token_key(account_id),
+    ] {
+        if let Ok(entry) = entry(&key) {
+            // Ignore NoEntry / other deletion errors — this is best effort.
+            let _ = entry.delete_credential();
+        }
     }
 }
 
@@ -277,5 +290,25 @@ mod tests {
         let roundtrip: Account =
             serde_json::from_str(&starttls_json).expect("deserialize starttls account");
         assert_eq!(roundtrip.imap_tls, ImapTls::Starttls);
+    }
+
+    #[test]
+    fn gmail_hosts_make_gmail_accounts() {
+        assert_eq!(
+            AccountKind::for_imap_host("imap.gmail.com"),
+            AccountKind::Gmail
+        );
+        assert_eq!(
+            AccountKind::for_imap_host(" IMAP.Gmail.com. "),
+            AccountKind::Gmail
+        );
+        assert_eq!(
+            AccountKind::for_imap_host("imap.googlemail.com"),
+            AccountKind::Gmail
+        );
+        assert_eq!(
+            AccountKind::for_imap_host("imap.example.com"),
+            AccountKind::Imap
+        );
     }
 }

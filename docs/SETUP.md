@@ -41,28 +41,21 @@ configuration file or message database.
 
 ### Gmail
 
-Gmail sign-in requires a Google OAuth client with the **Desktop app** application type.
-Create one in the [Google Cloud credentials
-console](https://console.cloud.google.com/apis/credentials), enable the Gmail API, and
-save the credentials to `google-oauth.json` in the config directory (see
-[Local data](#local-data)):
+Gmail accounts sign in with a **Google app password** over standard IMAP and SMTP:
 
-```json
-{
-  "clientId": "…apps.googleusercontent.com",
-  "clientSecret": "…"
-}
-```
+1. Turn on [2-Step Verification](https://myaccount.google.com/signinoptions/two-step-verification)
+   for the Google account (app passwords need it).
+2. Create an app password at <https://myaccount.google.com/apppasswords> (the add-account
+   dialog's Gmail tab links there).
+3. In the Gmail tab, enter the address and the 16-character app password. Spaces in the
+   password are ignored.
 
-The client secret is optional for a desktop OAuth client. For development, the
-`COSMIC_MAIL_GOOGLE_CLIENT_ID` and `COSMIC_MAIL_GOOGLE_CLIENT_SECRET` environment
-variables override the JSON file. Packaged builds can provide defaults with
-`COSMIC_MAIL_BUILD_GOOGLE_CLIENT_ID` and `COSMIC_MAIL_BUILD_GOOGLE_CLIENT_SECRET` at
-compile time.
+The app password is stored only in the platform keyring. Revoke it from the same Google page
+to sign Cosmic Mail out. Google Workspace accounts work the same way if the administrator
+allows app passwords.
 
-Cosmic Mail opens an RFC 8252 loopback PKCE flow in the browser, then uses SASL XOAUTH2
-with Gmail's IMAP service. The OAuth refresh token is stored only in the platform
-keyring.
+Gmail accounts added by an earlier version (which signed in with Google OAuth) stop syncing:
+remove the account in Settings and add it again with an app password.
 
 ## Settings
 
@@ -145,9 +138,8 @@ directories (`XDG_CONFIG_HOME` / `XDG_DATA_HOME`, when set, win on every platfor
 | account settings, without secrets | config: `accounts.json` |
 | global preferences, without secrets | config: `settings.json` |
 | colour scheme, appearance, window layout | config: `ui.json` |
-| Gmail OAuth client (optional) | config: `google-oauth.json` |
 | message cache | data: `mail.db` |
 
-IMAP passwords and OAuth refresh tokens live only in the platform keyring, service
+IMAP passwords (including Gmail app passwords) live only in the platform keyring, service
 `dev.pluscosmic.mail`: Windows Credential Manager, the macOS login Keychain, or the Secret
 Service on Linux.

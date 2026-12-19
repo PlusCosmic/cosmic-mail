@@ -26,7 +26,7 @@ in [ARCHITECTURE.md](ARCHITECTURE.md).
 | **search** | The backend full-text query run by pressing Enter in the header field. It matches the whole local cache (cached envelopes and any fetched bodies) via SQLite FTS5, is relevance-ranked, and is scoped to the current view (all accounts in the unified inbox, one account in account view). It replaces the message list with results and shows an active-search indicator until cleared. It is local-cache-only; server-side IMAP search is a later feature. |
 | **filter chips** | The `All`, `Unread`, and `Flagged` controls at the top of the message list. They filter the currently loaded messages client-side. |
 | **compose dialog** | The modal surface for creating a new message or reply and sending it through a selected account. Compose is currently plain text. |
-| **add-account dialog** | The modal surface for adding a password-authenticated IMAP account or starting Gmail sign-in. |
+| **add-account dialog** | The modal surface for adding an IMAP account or a Gmail account (with an app password). |
 | **settings dialog** | The modal surface for global preferences, opened from the account rail's settings cog or the command palette. `ui/view/modals.rs` renders it; preferences persist to `settings.json` via `Backend::get_settings`/`update_settings`. It currently exposes the **always download remote images** preference. |
 | **command palette** | The launcher-style `Ctrl+K` overlay that fuzzy-searches and runs the currently-applicable commands (view switching, compose, reply, message actions, sync, add account, search all mail), and doubles as
 the folder picker for **move**. `ui/view/modals.rs` renders it; `ui/palette.rs` ranks the commands. It is UI-only and adds no backend operations. |
@@ -38,8 +38,8 @@ the folder picker for **move**. `ui/view/modals.rs` renders it; `ui/palette.rs` 
 | term | definition |
 |---|---|
 | **account** | One configured email identity and its incoming/outgoing server settings. Its public projection contains an ID, email, display name, and account kind; secrets remain in the keyring. |
-| **IMAP account** | An account configured with IMAP/SMTP settings and a password. In authentication-specific discussion, **password account** distinguishes it from Gmail OAuth. |
-| **Gmail account** | An account authenticated with Google OAuth2 and XOAUTH2. It still uses the shared IMAP sync engine and SMTP sending path, not the Gmail REST API. |
+| **IMAP account** | An account configured with IMAP/SMTP settings and a password. |
+| **Gmail account** | An account on Gmail's IMAP/SMTP servers, signed in with a Google app password. It uses the shared IMAP sync engine and SMTP sending path, not OAuth or the Gmail REST API; its kind selects Gmail-specific behaviour (labels as folders, Sent saved by SMTP). |
 | **folder** | Cosmic Mail's UI, wire, and database term for an IMAP mailbox. A folder belongs to one account and has a server path, role, unread count, and total count. Use **mailbox** only when discussing IMAP protocol behavior. |
 | **folder role** | The normalized purpose of a folder: inbox, sent, drafts, trash, archive, spam, or normal. It comes from IMAP SPECIAL-USE attributes with name-based fallback heuristics. |
 | **message** | An email represented locally by a summary and, once fetched, a body. A cached copy belongs to one folder and account. |

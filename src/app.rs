@@ -94,7 +94,7 @@ pub fn run() {
     rune::tooling::set_app_id(APP_ID);
 
     // Both rustls crypto backends end up in the dependency tree (lettre ->
-    // ring, reqwest/oauth2 -> aws-lc-rs), so rustls cannot pick a process
+    // ring, reqwest -> aws-lc-rs), so rustls cannot pick a process
     // default itself and would panic on the first TLS connection.
     if rustls::crypto::ring::default_provider()
         .install_default()

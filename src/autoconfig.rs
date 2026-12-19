@@ -51,7 +51,7 @@ pub enum DiscoverySource {
 pub enum DiscoveredKind {
     /// Plain IMAP account.
     Imap,
-    /// Gmail (frontend should steer the user to Google sign-in).
+    /// Gmail (frontend steers the user to the Gmail app-password tab).
     Gmail,
 }
 
@@ -59,7 +59,7 @@ pub enum DiscoveredKind {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveredConfig {
-    /// `gmail` ⇒ frontend steers the user to the Gmail OAuth tab.
+    /// `gmail` ⇒ frontend steers the user to the Gmail app-password tab.
     pub kind: DiscoveredKind,
     /// IMAP host.
     pub imap_host: String,

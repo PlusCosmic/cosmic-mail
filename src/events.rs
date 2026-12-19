@@ -29,8 +29,6 @@ pub enum AppEvent {
         account_id: String,
         state: SyncState,
         error: Option<String>,
-        /// True only for a classified dead-credentials failure (Reconnect, not retry).
-        needs_reauth: bool,
     },
     /// A notification (or a second launch) asked to show and focus the window.
     Activate,

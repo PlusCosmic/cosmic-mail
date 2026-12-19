@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 
-use crate::accounts::{self, Account, AccountKind, ImapTls};
+use crate::accounts::{self, Account, AccountKind};
 use crate::error::{AppError, AppResult};
 use crate::events::{AppEvent, Events};
 use crate::settings::{self, Settings};
@@ -130,7 +130,9 @@ impl Backend {
         Ok(accounts.iter().map(Account::public).collect())
     }
 
-    /// Add a plain IMAP account, validating credentials by connecting first.
+    /// Add a password-authenticated account, validating credentials by connecting
+    /// first. Gmail's IMAP host makes it a Gmail account (signed in with an app
+    /// password); anything else is plain IMAP.
     pub async fn add_imap_account(
         &self,
         input: ImapAccountInput,
@@ -140,7 +142,7 @@ impl Backend {
             id: id.clone(),
             email: input.email.clone(),
             display_name: input.display_name.clone(),
-            kind: AccountKind::Imap,
+            kind: AccountKind::for_imap_host(&input.imap_host),
             imap_host: input.imap_host.clone(),
             imap_port: input.imap_port,
             imap_tls: input.imap_tls,
@@ -154,7 +156,7 @@ impl Backend {
 
         if let Err(err) = sync_imap::connect(&account).await {
             // Roll back the secret we just stored.
-            accounts::delete_secrets(&id, AccountKind::Imap);
+            accounts::delete_secrets(&id);
             return Err(AppError::msg(format!(
                 "Could not connect to the IMAP server: {err}"
             )));
@@ -202,100 +204,13 @@ impl Backend {
         Ok(())
     }
 
-    /// Run the interactive Gmail OAuth flow and register the account.
-    pub async fn start_gmail_oauth(&self) -> AppResult<accounts::AccountPublic> {
-        let outcome = crate::auth::oauth::run_oauth_flow()
-            .await
-            .map_err(AppError::from)?;
-
-        // Reuse an existing account for this email if present.
-        let existing = accounts::load_accounts()
-            .map_err(AppError::from)?
-            .into_iter()
-            .find(|a| a.email == outcome.email && a.kind == AccountKind::Gmail);
-
-        let account = match existing {
-            Some(a) => a,
-            None => Account {
-                id: uuid::Uuid::new_v4().to_string(),
-                email: outcome.email.clone(),
-                display_name: outcome.email.clone(),
-                kind: AccountKind::Gmail,
-                imap_host: "imap.gmail.com".to_string(),
-                imap_port: 993,
-                imap_tls: ImapTls::Implicit,
-                smtp_host: "smtp.gmail.com".to_string(),
-                smtp_port: 587,
-                username: outcome.email.clone(),
-            },
-        };
-
-        accounts::set_oauth_refresh_token(&account.id, &outcome.refresh_token)
-            .map_err(AppError::from)?;
-        crate::auth::oauth::cache_token(&account.id, &outcome.access_token, outcome.expires_in);
-
-        // Persist if new.
-        if accounts::load_accounts()
-            .map_err(AppError::from)?
-            .iter()
-            .all(|a| a.id != account.id)
-        {
-            accounts::add_account_to_disk(&account).map_err(AppError::from)?;
-        }
-
-        self.start_sync(account.clone());
-
-        Ok(account.public())
-    }
-
-    /// Re-run the interactive Gmail OAuth consent for an existing account.
-    ///
-    /// Recovers from dead credentials (e.g. the 7-day refresh-token expiry of a
-    /// "Testing"-status Google OAuth client) in place: the account, its folders,
-    /// and its cached mail are untouched — only the keyring refresh token is
-    /// replaced. Errors without storing anything if the completed consent belongs
-    /// to a different Google account than the one being reconnected.
-    pub async fn reauth_gmail_account(
-        &self,
-        account_id: String,
-    ) -> AppResult<accounts::AccountPublic> {
-        let account = load_account(&account_id)?;
-        if account.kind != AccountKind::Gmail {
-            return Err(AppError::msg(
-                "Only Gmail accounts use OAuth re-authentication",
-            ));
-        }
-
-        let outcome = crate::auth::oauth::run_oauth_flow()
-            .await
-            .map_err(AppError::from)?;
-
-        if !outcome.email.eq_ignore_ascii_case(&account.email) {
-            return Err(AppError::msg(format!(
-                "You signed in as {}, but this account is {}. Sign in with the matching Google account.",
-                outcome.email, account.email
-            )));
-        }
-
-        accounts::set_oauth_refresh_token(&account.id, &outcome.refresh_token)
-            .map_err(AppError::from)?;
-        crate::auth::oauth::cache_token(&account.id, &outcome.access_token, outcome.expires_in);
-
-        self.start_sync(account.clone());
-
-        Ok(account.public())
-    }
-
     /// Remove an account, its cached data, secrets, and running sync task.
     pub fn remove_account(&self, account_id: String) -> AppResult<()> {
         self.sync.stop(&account_id);
 
         let removed = accounts::remove_account_from_disk(&account_id).map_err(AppError::from)?;
         if let Some(account) = &removed {
-            accounts::delete_secrets(&account.id, account.kind);
-            if account.kind == AccountKind::Gmail {
-                crate::auth::oauth::forget(&account.id);
-            }
+            accounts::delete_secrets(&account.id);
         }
 
         let conn = self
